@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+"""Shared utilities, config loading, RPC, transcript telemetry, error taxonomy,
+and model cooldown tracking for Swarmer CLI and Stop hook."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 1
+
+DEFAULT_MODEL = "gemini-helium-xhigh"
+DEFAULT_VERIFIER_MODEL = "gemini-helium-xhigh"
+CROSS_VERIFIER_MODEL = "gemini-4-neon-xhigh"
+
+MODEL_ALIASES: dict[str, str] = {
+    "helium-xhigh": "gemini-helium-xhigh",
+    "helium-high": "gemini-helium-high",
+    "helium-medium": "gemini-helium-medium",
+    "helium-low": "gemini-helium-low",
+    "neon-xhigh": "gemini-4-neon-xhigh",
+    "neon-high": "gemini-4-neon-high",
+    "neon-medium": "gemini-4-neon-medium",
+    "neon-low": "gemini-4-neon-low",
+    "carbon-high": "gemini-4-carbon-high",
+    "carbon-medium": "gemini-4-carbon-medium",
+    "carbon-low": "gemini-4-carbon-low",
+    "hydrogen-xhigh": "gemini-4-hydrogen-xhigh",
+    "hydrogen-high": "gemini-4-hydrogen-high",
+    "opus-high": "claude-opus-5-5-high",
+    "sonnet-high": "claude-sonnet-5-5-high",
+}
+
+CONTEXT_WARN_TOKENS = 120_000
+
+HARD_TERMINATION_REASONS = {
+    "ERROR",
+    "USER_CANCELED",
+    "MAX_INVOCATIONS",
+    "MAX_FORCED_INVOCATIONS",
+    "MAX_TOKEN_BUDGET_EXCEEDED",
+}
+
+SWARM_WAIT_TERMINATION_REASONS = {
+    "TERMINAL_CUSTOM_HOOK",
+    "TERMINAL_STEP_TYPE",
+    "INJECTED_RESPONSE",
+}
+
+DEFAULT_COOLDOWN_SECONDS = 300
+MIN_COOLDOWN_SECONDS = 60
+MAX_COOLDOWN_SECONDS = 3600
+
+_RE_QUOTA_429 = re.compile(
+    r"\b429\b|resource_exhausted|quota\s+exceeded|rate\s*limit|too\s+many\s+requests|"
+    r"5h\s+quota|capacity\s+exhausted|model\s+overloaded",
+    re.IGNORECASE,
+)
+_RE_ENOSPC = re.compile(
+    r"\benospc\b|no\s+space\s+left\s+on\s+device|disk\s+full",
+    re.IGNORECASE,
+)
+_RE_TIMEOUT = re.compile(
+    r"\btimed?\s*out\b|deadline\s+exceeded|context\s+deadline",
+    re.IGNORECASE,
+)
+_RE_PERMISSION = re.compile(
+    r"awaiting\s+approval|approval\s+required|waiting\s+for\s+(?:user\s+)?(?:permission|approval|confirmation)|"
+    r"permission\s+denied\s+by\s+user|approve\s+this\s+command|needs?\s+user\s+approval",
+    re.IGNORECASE,
+)
+_RE_RETRY_AFTER = re.compile(
+    r"(?:retry[- ]?after|wait|cooldown|try\s+again\s+in)[^\d]{0,20}(\d+)\s*(s|sec|seconds|m|min|minutes|h|hr|hours)?",
+    re.IGNORECASE,
+)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def plugin_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def state_root() -> Path:
+    override = os.environ.get("SWARMER_STATE_DIR")
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME")
+    if xdg:
+        return Path(xdg).expanduser() / "swarmer"
+    return Path.home() / ".local" / "state" / "swarmer"
+
+
+def app_data_dir() -> Path:
+    env_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".gemini" / "antigravity"
+
+
+def resolve_model(raw: str | None, default: str = DEFAULT_MODEL) -> str:
+    if not raw:
+        return default
+    key = raw.strip().lower()
+    return MODEL_ALIASES.get(key, raw.strip())
+
+
+def project_key(project_id: str | None = None, cwd: str | None = None) -> str:
+    pid = (project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+    if pid:
+        return re.sub(r"[^a-zA-Z0-9._-]", "_", pid)
+    base = str(Path(cwd or os.getcwd()).resolve())
+    digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:12]
+    return f"dir-{digest}"
+
+
+def tasks_dir() -> Path:
+    d = state_root() / "tasks"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def by_conv_dir() -> Path:
+    d = state_root() / "by_conv"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def cooldowns_dir() -> Path:
+    d = state_root() / "cooldowns"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def project_dir(pkey: str) -> Path:
+    d = state_root() / "projects" / pkey
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def memory_path(pkey: str) -> Path:
+    return project_dir(pkey) / "memory.md"
+
+
+def invariants_path(pkey: str) -> Path:
+    return project_dir(pkey) / "invariants.md"
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
+def read_json(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def load_project_config(start_dir: Path) -> tuple[dict[str, Any], Path | None]:
+    """Locate and parse `.swarmer.json` walking upward from `start_dir`.
+
+    Returns `(config_dict, config_dir)`. Raises RuntimeError on malformed JSON.
+    """
+    env_cfg = os.environ.get("SWARMER_CONFIG", "").strip()
+    if env_cfg:
+        p = Path(env_cfg).expanduser().resolve()
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise RuntimeError(f"Invalid SWARMER_CONFIG at {p}: {exc}") from exc
+            if not isinstance(data, dict):
+                raise RuntimeError(f"SWARMER_CONFIG at {p} must be a JSON object.")
+            return data, p.parent
+        return {}, None
+
+    cur = start_dir.resolve()
+    home = Path.home().resolve()
+    for _ in range(12):
+        candidate = cur / ".swarmer.json"
+        if candidate.is_file():
+            try:
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise RuntimeError(f"Invalid .swarmer.json at {candidate}: {exc}") from exc
+            if not isinstance(data, dict):
+                raise RuntimeError(f".swarmer.json at {candidate} must be a JSON object.")
+            return data, cur
+        if cur == home or cur == cur.parent:
+            break
+        cur = cur.parent
+    return {}, None
+
+
+def conversation_rpc(method: str, body: dict[str, Any], timeout: int = 20) -> dict[str, Any]:
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if not addr or not csrf:
+        raise RuntimeError(
+            "ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN not set in environment. "
+            "Run swarmer.py from inside an Antigravity session."
+        )
+    url = f"http://{addr}/product.v1.ConversationService/{method}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"ConversationService/{method} HTTP {exc.code}: {err_body}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"ConversationService/{method} connection failed: {exc}") from exc
+
+
+def transcript_path_for(conversation_id: str) -> Path:
+    return (
+        app_data_dir()
+        / "brain"
+        / conversation_id
+        / ".system_generated"
+        / "logs"
+        / "transcript.jsonl"
+    )
+
+
+def summarize_transcript(conversation_id: str, explicit_path: Path | None = None) -> dict[str, Any]:
+    path = explicit_path if explicit_path is not None else transcript_path_for(conversation_id)
+    stats: dict[str, Any] = {
+        "exists": path.exists(),
+        "steps": 0,
+        "models": [],
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 0,
+        "last_context_tokens": 0,
+        "max_context_tokens": 0,
+        "compaction_count": 0,
+        "last_assistant_text": "",
+        "swarm_link": "",
+        "recent_errors": [],
+        "mtime": 0.0,
+    }
+    if not path.exists():
+        return stats
+    try:
+        stats["mtime"] = path.stat().st_mtime
+        models: set[str] = set()
+        recent_errors: list[str] = []
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                stats["steps"] += 1
+                ev_type = ev.get("type")
+                content = str(ev.get("content") or "")
+                ev_err = str(ev.get("error") or "")
+
+                if ev_type == "CHECKPOINT":
+                    stats["compaction_count"] += 1
+                elif ev_type == "PLANNER_RESPONSE":
+                    m = ev.get("model")
+                    if m:
+                        models.add(m)
+                    in_t = int(ev.get("input_tokens") or 0)
+                    cache_t = int(ev.get("cache_read_tokens") or 0)
+                    out_t = int(ev.get("output_tokens") or 0)
+                    stats["input_tokens"] += in_t
+                    stats["cache_read_tokens"] += cache_t
+                    stats["output_tokens"] += out_t
+                    ctx = in_t + cache_t
+                    if ctx:
+                        stats["last_context_tokens"] = ctx
+                        if ctx > stats["max_context_tokens"]:
+                            stats["max_context_tokens"] = ctx
+                    if content.strip():
+                        stats["last_assistant_text"] = content.strip()
+
+                if "sidecar://swarm/swarm_board/" in content and not stats["swarm_link"]:
+                    m_link = re.search(r"sidecar://swarm/swarm_board/[^\s)\"']+", content)
+                    if m_link:
+                        stats["swarm_link"] = m_link.group(0)
+
+                err_candidate = ev_err or ""
+                if not err_candidate and content:
+                    if (
+                        _RE_QUOTA_429.search(content)
+                        or _RE_ENOSPC.search(content)
+                        or _RE_TIMEOUT.search(content)
+                        or _RE_PERMISSION.search(content)
+                    ):
+                        err_candidate = content
+                if err_candidate:
+                    snippet = err_candidate.strip().replace("\n", " ")[:300]
+                    recent_errors.append(snippet)
+                    if len(recent_errors) > 6:
+                        recent_errors = recent_errors[-6:]
+
+        stats["models"] = sorted(models)
+        stats["recent_errors"] = recent_errors
+    except OSError:
+        pass
+    return stats
+
+
+def classify_failure(
+    term_reason: str = "",
+    error_msg: str = "",
+    last_text: str = "",
+    recent_errors: list[str] | None = None,
+) -> tuple[str, int | None]:
+    """Return `(error_class, retry_after_seconds_if_429)`.
+
+    Canonical error classes:
+      - quota_429
+      - enospc
+      - timeout
+      - permission_wait
+      - cancelled
+      - budget_limit
+      - runtime_error
+      - idle_no_report
+    """
+    tr = (term_reason or "").strip().upper()
+    if tr == "USER_CANCELED":
+        return "cancelled", None
+    if tr in {"MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"}:
+        return "budget_limit", None
+
+    haystack_parts = [error_msg or "", last_text or ""]
+    if recent_errors:
+        haystack_parts.extend(recent_errors[-4:])
+    haystack = "\n".join(p for p in haystack_parts if p)
+
+    if _RE_QUOTA_429.search(haystack):
+        retry_s = DEFAULT_COOLDOWN_SECONDS
+        m = _RE_RETRY_AFTER.search(haystack)
+        if m:
+            val = int(m.group(1))
+            unit = (m.group(2) or "s").lower()
+            if unit.startswith("m"):
+                val *= 60
+            elif unit.startswith("h"):
+                val *= 3600
+            retry_s = max(MIN_COOLDOWN_SECONDS, min(MAX_COOLDOWN_SECONDS, val))
+        return "quota_429", retry_s
+
+    if _RE_ENOSPC.search(haystack):
+        return "enospc", None
+
+    if _RE_TIMEOUT.search(haystack):
+        return "timeout", None
+
+    if _RE_PERMISSION.search(haystack):
+        return "permission_wait", None
+
+    if tr == "ERROR" or (error_msg or "").strip():
+        return "runtime_error", None
+
+    return "idle_no_report", None
+
+
+def _cooldown_file(model: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9._-]", "_", model.strip())
+    return cooldowns_dir() / f"{safe}.json"
+
+
+def record_model_cooldown(
+    model: str,
+    seconds: int = DEFAULT_COOLDOWN_SECONDS,
+    reason: str = "quota_429",
+    task_id: str = "",
+) -> dict[str, Any]:
+    now = time.time()
+    sec = max(MIN_COOLDOWN_SECONDS, min(MAX_COOLDOWN_SECONDS, int(seconds)))
+    until_ts = now + sec
+    # Extend existing cooldown rather than shortening it
+    existing = read_json(_cooldown_file(model))
+    if existing and float(existing.get("until_ts") or 0) > until_ts:
+        until_ts = float(existing["until_ts"])
+    payload = {
+        "model": model,
+        "until_ts": until_ts,
+        "until_iso": datetime.fromtimestamp(until_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "recorded_at": now_iso(),
+        "reason": reason,
+        "task_id": task_id,
+    }
+    atomic_write_json(_cooldown_file(model), payload)
+    return payload
+
+
+def get_active_cooldown(model: str) -> dict[str, Any] | None:
+    path = _cooldown_file(model)
+    data = read_json(path)
+    if not data:
+        return None
+    until_ts = float(data.get("until_ts") or 0)
+    remaining = int(round(until_ts - time.time()))
+    if remaining <= 0:
+        path.unlink(missing_ok=True)
+        return None
+    out = dict(data)
+    out["remaining_seconds"] = remaining
+    return out
+
+
+def list_active_cooldowns() -> list[dict[str, Any]]:
+    active: list[dict[str, Any]] = []
+    cdir = cooldowns_dir()
+    for p in sorted(cdir.glob("*.json")):
+        data = read_json(p)
+        if not data:
+            continue
+        until_ts = float(data.get("until_ts") or 0)
+        rem = int(round(until_ts - time.time()))
+        if rem <= 0:
+            p.unlink(missing_ok=True)
+            continue
+        item = dict(data)
+        item["remaining_seconds"] = rem
+        active.append(item)
+    return active
+
+
+def clear_model_cooldown(model: str | None = None) -> int:
+    if model:
+        p = _cooldown_file(model)
+        if p.exists():
+            p.unlink(missing_ok=True)
+            return 1
+        return 0
+    count = 0
+    for p in cooldowns_dir().glob("*.json"):
+        p.unlink(missing_ok=True)
+        count += 1
+    return count
+
+
+def live_conversation_snapshot(
+    conversation_id: str,
+    rpc_fn: Any = None,
+) -> dict[str, Any]:
+    """Query coordinator state + all live child workers via ConversationService."""
+    rpc = rpc_fn or conversation_rpc
+    coord_state = "UNKNOWN"
+    coord_updated = ""
+    workers: list[dict[str, Any]] = []
+    error: str | None = None
+    try:
+        conv = rpc("GetConversation", {"conversationId": conversation_id})
+        st = conv.get("state") or {}
+        coord_state = st.get("runState") or "UNKNOWN"
+        coord_updated = st.get("updateTime") or ""
+        children = rpc(
+            "ListConversations",
+            {"parentConversationId": conversation_id, "pageSize": 50},
+        )
+        for child in children.get("conversations") or []:
+            cst = child.get("state") or {}
+            cann = child.get("annotations") or {}
+            workers.append(
+                {
+                    "id": child.get("id", ""),
+                    "title": cann.get("title") or "",
+                    "runState": cst.get("runState") or "UNKNOWN",
+                    "updateTime": cst.get("updateTime") or "",
+                }
+            )
+    except Exception as exc:  # noqa: BLE001
+        error = str(exc)
+
+    running_workers = [w for w in workers if w["runState"] == "RUN_STATE_RUNNING"]
+    any_running = (coord_state == "RUN_STATE_RUNNING") or bool(running_workers)
+    return {
+        "coord_state": coord_state,
+        "coord_updated": coord_updated,
+        "workers": workers,
+        "running_workers_count": len(running_workers),
+        "any_running": any_running,
+        "error": error,
+    }
+
+
+def collect_total_tokens(conversation_id: str, workers: list[dict[str, Any]]) -> dict[str, Any]:
+    coord = summarize_transcript(conversation_id)
+    total_in = coord["input_tokens"]
+    total_cache = coord["cache_read_tokens"]
+    total_out = coord["output_tokens"]
+    coord_comp = coord["compaction_count"]
+    worker_comp = 0
+    max_ctx = coord["max_context_tokens"]
+    models = set(coord["models"])
+    worker_models: dict[str, list[str]] = {}
+    observed_worker_models: set[str] = set()
+
+    for w in workers:
+        wid = w.get("id", "")
+        if not wid:
+            continue
+        ws = summarize_transcript(wid)
+        total_in += ws["input_tokens"]
+        total_cache += ws["cache_read_tokens"]
+        total_out += ws["output_tokens"]
+        worker_comp += ws["compaction_count"]
+        if ws["max_context_tokens"] > max_ctx:
+            max_ctx = ws["max_context_tokens"]
+        models.update(ws["models"])
+        worker_models[wid] = ws["models"]
+        observed_worker_models.update(ws["models"])
+
+    return {
+        "coord_input_tokens": coord["input_tokens"],
+        "coord_cache_read_tokens": coord["cache_read_tokens"],
+        "coord_output_tokens": coord["output_tokens"],
+        "total_input_tokens": total_in,
+        "total_cache_read_tokens": total_cache,
+        "total_output_tokens": total_out,
+        "coord_compactions": coord_comp,
+        "worker_compactions": worker_comp,
+        "total_compactions": coord_comp + worker_comp,
+        "coord_max_context_tokens": coord["max_context_tokens"],
+        "max_context_tokens": max_ctx,
+        "models_used": sorted(models),
+        "observed_worker_models": sorted(observed_worker_models),
+        "worker_models": worker_models,
+        "workers_count": len(workers),
+    }
+
+
+def append_memory_entry(pkey: str, entry: str, max_lines: int = 120) -> None:
+    mpath = memory_path(pkey)
+    if mpath.exists():
+        lines = mpath.read_text(encoding="utf-8").splitlines()
+    else:
+        lines = [
+            "# Swarmer Project Memory",
+            "",
+            "Compact rolling log of architectural decisions, conventions, and completed tasks.",
+            "",
+        ]
+    lines.append(entry)
+    if len(lines) > max_lines:
+        header = lines[:4]
+        tail = lines[-(max_lines - 4) :]
+        lines = header + tail
+    atomic_write_text(mpath, "\n".join(lines) + "\n")
+
+
+def read_invariants(pkey: str) -> list[str]:
+    ipath = invariants_path(pkey)
+    if not ipath.exists():
+        return []
+    items: list[str] = []
+    for line in ipath.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if s.startswith("- "):
+            items.append(s[2:].strip())
+    return items
+
+
+def write_invariants(pkey: str, items: list[str]) -> Path:
+    ipath = invariants_path(pkey)
+    if not items:
+        ipath.unlink(missing_ok=True)
+        return ipath
+    lines = [
+        "# Swarmer Pinned Project Invariants",
+        "",
+        "Permanent, non-evictable architectural rules and constraints. Every spawned session MUST honor these.",
+        "",
+        *[f"- {item}" for item in items],
+    ]
+    atomic_write_text(ipath, "\n".join(lines) + "\n")
+    return ipath
+
+
+def pin_invariant(pkey: str, note: str) -> tuple[bool, Path]:
+    clean = " ".join(note.strip().splitlines()).strip()
+    if not clean:
+        raise RuntimeError("Invariant text cannot be empty.")
+    items = read_invariants(pkey)
+    if any(existing.lower() == clean.lower() for existing in items):
+        return False, invariants_path(pkey)
+    items.append(clean)
+    return True, write_invariants(pkey, items)
+
+
+def unpin_invariant(pkey: str, selector: str) -> list[str]:
+    sel = selector.strip()
+    items = read_invariants(pkey)
+    if not items or not sel:
+        return []
+    removed: list[str] = []
+    kept: list[str] = []
+    if sel.isdigit():
+        idx = int(sel)
+        for i, item in enumerate(items, start=1):
+            if i == idx:
+                removed.append(item)
+            else:
+                kept.append(item)
+    else:
+        low = sel.lower()
+        for item in items:
+            if low in item.lower():
+                removed.append(item)
+            else:
+                kept.append(item)
+    if removed:
+        write_invariants(pkey, kept)
+    return removed

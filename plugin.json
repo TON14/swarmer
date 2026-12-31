@@ -1,0 +1,14 @@
+{
+  "name": "swarmer",
+  "displayName": "Swarmer — Mega-Coordinator",
+  "description": "Keep one clean Mega-Coordinator chat while delegating work to fresh Gemini Helium (XHigh) subagents and isolated Swarm sessions with SHA-bound attestation, nested worktrees, 429 cooldown recovery, live workspace pulse, and hybrid remote targets.",
+  "version": "1.1.0",
+  "homepage": "https://github.com/TON14/swarmer",
+  "repository": "https://github.com/TON14/swarmer",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/swarmer Включи режим мега-координатора и помоги спланировать и реализовать задачу через свежие Swarm-сессии",
+    "/swarmer Проверь статус активных задач, воркеров, cooldown и здоровье удалённых таргетов",
+    "/swarmer Разбей крупную фичу на независимые треки и запусти свежую Swarm-сессию на Gemini Helium (XHigh) с кросс-модельным верификатором"
+  ]
+}

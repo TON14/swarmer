@@ -1,0 +1,1765 @@
+#!/usr/bin/env python3
+"""Swarmer CLI v1.1 — Mega-Coordinator orchestrator for Google Antigravity.
+
+Features:
+- Fresh isolated Antigravity sessions (Swarm or single-agent) on exact models
+- Project-aware `.swarmer.json` config (nested git_repo, custom worktree/cleanup
+  hooks, local & remote resource pre-flight, custom pulse_cmd, complete_gate_cmd)
+- Verifiable SHA-bound completion attestation (base_sha..head_sha, dirty-tree &
+  read-only mutation guards, cross-verify worker model verification)
+- Failure taxonomy (`quota_429`, `enospc`, `timeout`, `permission_wait`, ...),
+  shared model 429 cooldowns + `--fallback-model`, child compaction telemetry,
+  and first-class `resume [--reuse-worktree]`
+- Non-evictable pinned invariants (`memory pin`) + rolling `memory.md` +
+  freshness-stamped `pulse.md` injected at spawn
+- Hybrid local + remote SSH target visibility (`targets`, `status --all-targets`,
+  `--compute-target`) and sanctioned remote execution (`--target`) via `agy -p --server`
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from swarmer_common import (  # noqa: E402
+    CONTEXT_WARN_TOKENS,
+    CROSS_VERIFIER_MODEL,
+    DEFAULT_MODEL,
+    DEFAULT_VERIFIER_MODEL,
+    MODEL_ALIASES,
+    SCHEMA_VERSION,
+    append_memory_entry,
+    atomic_write_json,
+    atomic_write_text,
+    by_conv_dir,
+    classify_failure,
+    clear_model_cooldown,
+    collect_total_tokens,
+    conversation_rpc,
+    get_active_cooldown,
+    invariants_path,
+    list_active_cooldowns,
+    live_conversation_snapshot as _live_snapshot_impl,
+    load_project_config,
+    memory_path,
+    now_iso,
+    pin_invariant,
+    plugin_root,
+    project_key,
+    read_invariants,
+    read_json,
+    record_model_cooldown,
+    resolve_model,
+    state_root,
+    summarize_transcript,
+    tasks_dir,
+    unpin_invariant,
+)
+from swarmer_git import (  # noqa: E402
+    check_local_preflight,
+    cleanup_worktree,
+    create_worktree,
+    generate_workspace_pulse,
+    git_branch,
+    git_changed_files_since,
+    git_commits_since,
+    git_diff_stat,
+    git_dirty_files,
+    git_head_sha,
+    is_git_repo,
+    resolve_git_repo,
+    run_complete_gate,
+)
+from swarmer_remote import (  # noqa: E402
+    get_target_config,
+    probe_all_targets,
+    probe_target,
+    spawn_remote_task,
+    wait_remote_task,
+)
+
+
+def live_conversation_snapshot(conversation_id: str) -> dict[str, Any]:
+    return _live_snapshot_impl(conversation_id, rpc_fn=conversation_rpc)
+
+
+def make_task_id(title: str) -> str:
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:24] or "task"
+    short = uuid.uuid4().hex[:6]
+    return f"{ts}-{slug}-{short}"
+
+
+def list_active_sibling_tasks(pkey: str, exclude_task_id: str = "") -> list[dict[str, Any]]:
+    """Return metadata of currently active local Swarmer tasks in `pkey`."""
+    active: list[dict[str, Any]] = []
+    for tdir in sorted(tasks_dir().iterdir()):
+        if not tdir.is_dir():
+            continue
+        meta = read_json(tdir / "meta.json")
+        if not meta or meta.get("project_key") != pkey:
+            continue
+        if exclude_task_id and meta.get("task_id") == exclude_task_id:
+            continue
+        if (tdir / "DONE.json").exists() or (tdir / "STOPPED.json").exists():
+            continue
+        if meta.get("execution_target", "local") != "local":
+            active.append(meta)
+            continue
+        cid = meta.get("conversation_id")
+        if not cid:
+            continue
+        snap = live_conversation_snapshot(cid)
+        if snap["any_running"]:
+            active.append(meta)
+    return active
+
+
+def find_active_rw_conflict(pkey: str) -> dict[str, Any] | None:
+    """Return meta of an active local rw non-worktree task in the same project, if any."""
+    for meta in list_active_sibling_tasks(pkey):
+        if meta.get("execution_target", "local") != "local":
+            continue
+        if meta.get("access") == "rw" and not meta.get("worktree_path"):
+            return meta
+    return None
+
+
+def find_active_worktree_owner(worktree_path: str, exclude_task_id: str = "") -> dict[str, Any] | None:
+    """Check if any running task already owns `worktree_path`."""
+    target = str(Path(worktree_path).resolve())
+    for tdir in sorted(tasks_dir().iterdir()):
+        if not tdir.is_dir():
+            continue
+        meta = read_json(tdir / "meta.json")
+        if not meta or meta.get("task_id") == exclude_task_id:
+            continue
+        wt = str(meta.get("worktree_path") or "").strip()
+        if not wt or str(Path(wt).resolve()) != target:
+            continue
+        if (tdir / "DONE.json").exists() or (tdir / "STOPPED.json").exists():
+            continue
+        cid = meta.get("conversation_id")
+        if cid and live_conversation_snapshot(cid)["any_running"]:
+            return meta
+    return None
+
+
+def build_child_prompt(
+    task_id: str,
+    title: str,
+    mode: str,
+    access: str,
+    brief_path: Path,
+    pulse_path: Path,
+    inv_path: Path,
+    mem_path: Path,
+    script_path: Path,
+    runner_skill_path: Path,
+    verifier_model: str,
+    cross_verify: bool,
+    worktree_path: Path | None,
+    worktree_branch: str | None,
+    require_clean_tree: bool,
+) -> str:
+    lines: list[str] = []
+    if mode == "swarm":
+        lines.append(f"/swarm [SWARMER_TASK_ID={task_id}] {title}")
+    else:
+        lines.append(f"[SWARMER_TASK_ID={task_id}] {title}")
+    lines.append("")
+    lines.append("You are a fresh, isolated execution session spawned by the Swarmer Mega-Coordinator.")
+    lines.append("Follow these mandatory steps in order:")
+    step_n = 1
+    lines.append(
+        f"{step_n}. Read the execution playbook skill at `{runner_skill_path}` "
+        "(skill name: `swarmer-runner`) before doing any work."
+    )
+    step_n += 1
+    lines.append(f"{step_n}. Read your complete task brief at `{brief_path}`.")
+    step_n += 1
+    lines.append(
+        f"{step_n}. Read the live freshness-stamped workspace pulse at `{pulse_path}` "
+        "(check any STALE/DRIFT/resource warnings and active sibling tasks)."
+    )
+    if inv_path.exists():
+        step_n += 1
+        lines.append(
+            f"{step_n}. Read **pinned non-evictable project invariants** at `{inv_path}` "
+            "(hard rules you MUST obey)."
+        )
+    if mem_path.exists():
+        step_n += 1
+        lines.append(f"{step_n}. Read shared project rolling memory at `{mem_path}`.")
+    if worktree_path:
+        lines.append(
+            f"- **ISOLATED GIT WORKTREE**: Do ALL file reads, edits, builds, and git commits "
+            f"strictly inside `{worktree_path}` (branch `{worktree_branch}`). "
+            "Do NOT modify files in the main working tree. Commit all intended changes cleanly before calling `complete`."
+        )
+    elif require_clean_tree and access == "rw":
+        lines.append(
+            "- **CLEAN TREE CONTRACT**: This project enforces clean git state on `complete --status ok`."
+        )
+    if access == "ro":
+        lines.append(
+            "- **READ-ONLY TASK**: Do NOT modify, create, or delete any project files "
+            "(enforced mechanically on `complete`)."
+        )
+    if mode == "swarm":
+        cv_note = (
+            f" Cross-model verification is REQUIRED: `@verifier` MUST run on `{verifier_model}` "
+            "(verified mechanically from worker transcripts on `complete`)."
+            if cross_verify
+            else ""
+        )
+        lines.append(
+            f"- **EXECUTION MODE**: `swarm` (explicitly authorized by `swarmer-runner`). "
+            f"Set swarm title, load `swarm_pane` if available, split into clean non-overlapping workers, "
+            f"and include a `@verifier` worker (model: `{verifier_model}`).{cv_note} "
+            "Land/merge all worker changes BEFORE calling `swarm(action='kill')`."
+        )
+    else:
+        lines.append(
+            "- **EXECUTION MODE**: `single` (focused direct execution without spawning a swarm)."
+        )
+    lines.append(
+        "- **MANDATORY COMPLETION HANDOFF**: Only AFTER all work and verification have finished "
+        "(and all swarm workers are done/killed), run:"
+    )
+    lines.append(
+        f'  `python3 "{script_path}" complete {task_id} --status ok '
+        '--summary "<concise 2-5 sentence summary>" '
+        '--verification "<exact checks/tests run and pass/fail>" '
+        '--files "<comma-separated changed files>" '
+        '--decisions "<key decisions to remember, if any>"`'
+    )
+    lines.append(
+        "  (Use `--status blocked` or `--status failed` with `--open-questions` if you cannot finish.)"
+    )
+    lines.append("  Do NOT spawn another swarmer session (recursion is forbidden).")
+    return "\n".join(lines)
+
+
+def _execute_spawn(
+    *,
+    title: str,
+    brief_text: str,
+    mode: str,
+    access: str,
+    raw_model: str | None,
+    raw_verifier_model: str | None,
+    cross_verify: bool,
+    fallback_model_raw: str | None,
+    worktree: bool,
+    reuse_worktree_path: Path | None = None,
+    reuse_worktree_branch: str | None = None,
+    inherited_base_sha: str | None = None,
+    resumed_from: str = "",
+    compute_target: str | None = None,
+    execution_target: str | None = None,
+    strict_sync: bool = False,
+    skip_preflight: bool = False,
+    force: bool = False,
+    allow_nested: bool = False,
+    project_id_override: str | None = None,
+    cwd_override: str | None = None,
+) -> int:
+    # 1. Hard recursion guard
+    current_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if current_cid and (by_conv_dir() / f"{current_cid}.json").exists() and not allow_nested:
+        print(
+            json.dumps(
+                {
+                    "error": "recursion_blocked",
+                    "message": (
+                        "Current conversation is already a Swarmer child session. "
+                        "Use native `swarm` workers or `invoke_subagent` instead of spawning nested Swarmer sessions."
+                    ),
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    if not brief_text.strip():
+        print("Error: brief cannot be empty.", file=sys.stderr)
+        return 2
+
+    repo_root = Path(cwd_override or os.getcwd()).resolve()
+    cfg, cfg_dir = load_project_config(repo_root)
+    proj_id = (project_id_override or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+    pkey = project_key(proj_id, str(repo_root))
+
+    # 2. Resolve model + check shared 429 cooldown
+    requested_model = resolve_model(raw_model, DEFAULT_MODEL)
+    model = requested_model
+    fallback_from = ""
+    cd = get_active_cooldown(model)
+    if cd:
+        if fallback_model_raw:
+            fb = resolve_model(fallback_model_raw)
+            fb_cd = get_active_cooldown(fb)
+            if fb_cd and not force:
+                print(
+                    json.dumps(
+                        {
+                            "error": "model_in_cooldown",
+                            "message": (
+                                f"Both primary `{model}` ({cd['remaining_seconds']}s left) and "
+                                f"fallback `{fb}` ({fb_cd['remaining_seconds']}s left) are in 429 cooldown."
+                            ),
+                            "cooldown": cd,
+                            "fallback_cooldown": fb_cd,
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    file=sys.stderr,
+                )
+                return 8
+            fallback_from = model
+            model = fb
+        elif not force:
+            print(
+                json.dumps(
+                    {
+                        "error": "model_in_cooldown",
+                        "message": (
+                            f"Model `{model}` is in shared 429 cooldown for {cd['remaining_seconds']}s "
+                            f"(until {cd['until_iso']}). Pass --fallback-model <model>, wait, "
+                            "clear with `swarmer.py cooldown clear`, or pass --force."
+                        ),
+                        "cooldown": cd,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 8
+
+    verifier_model = resolve_model(
+        raw_verifier_model,
+        CROSS_VERIFIER_MODEL if cross_verify else model,
+    )
+
+    # 3. Local resource pre-flight
+    preflight = check_local_preflight(repo_root, cfg)
+    if not skip_preflight and not execution_target:
+        if access == "rw" and not preflight["ok"] and not force:
+            print(
+                json.dumps(
+                    {
+                        "error": "preflight_failed",
+                        "message": "Local resource pre-flight failed. Free resources, run `swarmer.py cleanup --done`, or pass --force.",
+                        "failures": preflight["failures"],
+                        "metrics": preflight["metrics"],
+                        "thresholds": preflight["thresholds"],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 6
+
+    # 4. Remote target probe (if --compute-target or --target)
+    target_name = execution_target or compute_target
+    target_cfg: dict[str, Any] | None = None
+    remote_probe: dict[str, Any] | None = None
+    if target_name:
+        target_cfg = get_target_config(cfg, target_name)
+        remote_probe = probe_target(target_name, target_cfg, repo_root)
+        if not skip_preflight and not force:
+            if not remote_probe.get("reachable") or not remote_probe.get("preflight_ok"):
+                print(
+                    json.dumps(
+                        {
+                            "error": "remote_preflight_failed",
+                            "target": target_name,
+                            "failures": remote_probe.get("preflight_failures") or [],
+                            "probe": remote_probe,
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    file=sys.stderr,
+                )
+                return 6
+            if execution_target:
+                agy_srv = remote_probe.get("agy_server") or {}
+                if agy_srv.get("status") != "running" or agy_srv.get("auth") != "ok":
+                    print(
+                        json.dumps(
+                            {
+                                "error": "remote_agy_server_not_ready",
+                                "target": target_name,
+                                "message": (
+                                    f"Remote target `{target_name}` requires running `agy server` with Auth: ok "
+                                    f"(got status={agy_srv.get('status')}, auth={agy_srv.get('auth')})."
+                                ),
+                                "agy_server": agy_srv,
+                            },
+                            indent=2,
+                            ensure_ascii=False,
+                        ),
+                        file=sys.stderr,
+                    )
+                    return 6
+            if strict_sync and remote_probe.get("drifted_files"):
+                print(
+                    json.dumps(
+                        {
+                            "error": "remote_sync_drift",
+                            "target": target_name,
+                            "drifted_files": remote_probe["drifted_files"],
+                            "sync_files": remote_probe.get("sync_files") or [],
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    file=sys.stderr,
+                )
+                return 6
+
+    # 5. Concurrent write-lock check for local rw non-worktree tasks
+    using_worktree = bool(worktree or reuse_worktree_path)
+    if not execution_target and access == "rw" and not using_worktree and not force:
+        conflict = find_active_rw_conflict(pkey)
+        if conflict:
+            print(
+                json.dumps(
+                    {
+                        "error": "workspace_write_lock",
+                        "message": (
+                            f"Another active read-write task ({conflict['task_id']}: "
+                            f"{conflict['title']}) is currently running in this project. "
+                            "Wait for it to finish, pass --worktree for isolated parallel git execution, "
+                            "pass --access ro for read-only work, or --force to override."
+                        ),
+                        "blocking_task_id": conflict["task_id"],
+                        "blocking_conversation_id": conflict["conversation_id"],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 3
+
+    # 6. Resolve nested git repo + worktree setup
+    git_repo_root = resolve_git_repo(repo_root, cfg, cfg_dir)
+    task_id = make_task_id(title)
+    tdir = tasks_dir() / task_id
+    tdir.mkdir(parents=True, exist_ok=True)
+
+    wt_path: Path | None = None
+    wt_branch: str | None = None
+    if reuse_worktree_path is not None:
+        if not reuse_worktree_path.is_dir():
+            shutil.rmtree(tdir, ignore_errors=True)
+            print(
+                json.dumps(
+                    {
+                        "error": "worktree_missing",
+                        "message": f"Cannot reuse missing worktree `{reuse_worktree_path}`.",
+                    },
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        wt_path = reuse_worktree_path
+        wt_branch = reuse_worktree_branch or git_branch(wt_path)
+    elif worktree and not execution_target:
+        if git_repo_root is None:
+            shutil.rmtree(tdir, ignore_errors=True)
+            print(
+                json.dumps(
+                    {
+                        "error": "not_a_git_repo",
+                        "message": f"--worktree requested, but `{repo_root}` is not a git repository (and no .swarmer.json `git_repo` set).",
+                    },
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            wt_path, wt_branch = create_worktree(repo_root, git_repo_root, task_id, cfg)
+        except Exception:
+            shutil.rmtree(tdir, ignore_errors=True)
+            raise
+
+    effective_repo = wt_path if wt_path is not None else git_repo_root
+    base_sha = inherited_base_sha or (git_head_sha(effective_repo) if effective_repo else "")
+    base_branch = git_branch(effective_repo) if effective_repo else ""
+    base_dirty_files = git_dirty_files(effective_repo) if effective_repo else []
+
+    # 7. Write brief.md + live freshness-stamped pulse.md
+    brief_path = tdir / "brief.md"
+    brief_doc = (
+        f"# Task Brief: {title}\n\n"
+        f"- **Task ID**: `{task_id}`\n"
+        f"- **Mode**: `{mode}`\n"
+        f"- **Access**: `{access}`\n"
+        f"- **Coordinator Model**: `{model}`"
+        + (f" (fallback from `{fallback_from}` due to 429 cooldown)" if fallback_from else "")
+        + "\n"
+        + (f"- **Verifier Model**: `{verifier_model}`" + (" (cross-verify enforced)" if cross_verify else "") + "\n" if mode == "swarm" else "")
+        + (f"- **Git Worktree**: `{wt_path}` (branch `{wt_branch}`)\n" if wt_path else "")
+        + (f"- **Base SHA**: `{base_sha}`\n" if base_sha else "")
+        + (f"- **Resumed From**: `{resumed_from}`\n" if resumed_from else "")
+        + (f"- **Compute Target**: `{compute_target}`\n" if compute_target else "")
+        + (f"- **Execution Target**: `{execution_target}`\n" if execution_target else "")
+        + f"- **Created**: {now_iso()}\n\n"
+        f"---\n\n{brief_text.strip()}\n"
+    )
+    atomic_write_text(brief_path, brief_doc)
+
+    siblings = list_active_sibling_tasks(pkey, exclude_task_id=task_id)
+    pulse_doc = generate_workspace_pulse(
+        workspace_root=repo_root,
+        git_repo_root=git_repo_root,
+        effective_repo=effective_repo,
+        config=cfg,
+        sibling_tasks=siblings,
+        preflight=preflight,
+        remote_probe=remote_probe,
+    )
+    pulse_path = tdir / "pulse.md"
+    atomic_write_text(pulse_path, pulse_doc)
+
+    inv_path = invariants_path(pkey)
+    mem_path = memory_path(pkey)
+    script_path = Path(__file__).resolve()
+    runner_skill_path = plugin_root() / "skills" / "swarmer-runner" / "SKILL.md"
+
+    # 8A. Remote execution branch (--target <name>)
+    if execution_target and target_cfg is not None:
+        inv_text = inv_path.read_text(encoding="utf-8") if inv_path.exists() else ""
+        mem_text = mem_path.read_text(encoding="utf-8") if mem_path.exists() else ""
+        rinfo = spawn_remote_task(
+            task_id=task_id,
+            title=title,
+            mode=mode,
+            access=access,
+            model=model,
+            target_name=execution_target,
+            target_cfg=target_cfg,
+            brief_doc=brief_doc,
+            pulse_doc=pulse_doc,
+            invariants_doc=inv_text,
+            memory_doc=mem_text,
+        )
+        remote_cid = f"remote:{execution_target}:{task_id}"
+        meta = {
+            "schema_version": SCHEMA_VERSION,
+            "task_id": task_id,
+            "title": title,
+            "conversation_id": remote_cid,
+            "execution_target": execution_target,
+            "remote_ssh": rinfo["ssh"],
+            "remote_pid": rinfo["remote_pid"],
+            "remote_task_dir": rinfo["remote_task_dir"],
+            "compute_target": execution_target,
+            "parent_coordinator_id": current_cid,
+            "project_id": proj_id,
+            "project_key": pkey,
+            "cwd": str(repo_root),
+            "git_repo_root": str(git_repo_root) if git_repo_root else "",
+            "mode": mode,
+            "access": access,
+            "model": rinfo["remote_model"],
+            "fallback_from": fallback_from,
+            "verifier_model": verifier_model if mode == "swarm" else "",
+            "cross_verify": bool(cross_verify),
+            "worktree_path": "",
+            "worktree_branch": "",
+            "base_sha": base_sha,
+            "base_branch": base_branch,
+            "base_dirty_files": base_dirty_files,
+            "resumed_from": resumed_from,
+            "created_at": now_iso(),
+            "created_ts": time.time(),
+            "brief_path": str(brief_path),
+            "pulse_path": str(pulse_path),
+        }
+        atomic_write_json(tdir / "meta.json", meta)
+        result = {
+            "status": "spawned_remote",
+            "task_id": task_id,
+            "execution_target": execution_target,
+            "remote_pid": rinfo["remote_pid"],
+            "remote_task_dir": rinfo["remote_task_dir"],
+            "mode": mode,
+            "access": access,
+            "model": rinfo["remote_model"],
+            "fallback_from": fallback_from or None,
+            "pulse_path": str(pulse_path),
+            "drifted_files": (remote_probe or {}).get("drifted_files") or [],
+            "wait_command": f'python3 "{script_path}" wait {task_id}',
+        }
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+
+    # 8B. Local execution branch (ConversationService/CreateConversation)
+    prompt = build_child_prompt(
+        task_id=task_id,
+        title=title,
+        mode=mode,
+        access=access,
+        brief_path=brief_path,
+        pulse_path=pulse_path,
+        inv_path=inv_path,
+        mem_path=mem_path,
+        script_path=script_path,
+        runner_skill_path=runner_skill_path,
+        verifier_model=verifier_model,
+        cross_verify=cross_verify,
+        worktree_path=wt_path,
+        worktree_branch=wt_branch,
+        require_clean_tree=bool(cfg.get("require_clean_tree", False)),
+    )
+
+    conv_title = f"[Swarmer] {title}"
+    tags = ["swarmer", f"swarmer-{mode}", f"swarmer-{access}"]
+    if resumed_from:
+        tags.append("swarmer-resumed")
+    req_body: dict[str, Any] = {
+        "title": conv_title,
+        "tags": tags,
+        "model": model,
+        "prompt": [{"text": prompt}],
+    }
+    if proj_id:
+        req_body["projectId"] = proj_id
+
+    resp = conversation_rpc("CreateConversation", req_body)
+    conv = resp.get("conversation") or {}
+    cid = conv.get("id", "")
+    if not cid:
+        print(f"Error: CreateConversation returned no conversation id: {resp}", file=sys.stderr)
+        return 1
+
+    meta = {
+        "schema_version": SCHEMA_VERSION,
+        "task_id": task_id,
+        "title": title,
+        "conversation_id": cid,
+        "execution_target": "local",
+        "compute_target": compute_target or "",
+        "parent_coordinator_id": current_cid,
+        "project_id": proj_id,
+        "project_key": pkey,
+        "cwd": str(repo_root),
+        "git_repo_root": str(git_repo_root) if git_repo_root else "",
+        "mode": mode,
+        "access": access,
+        "model": model,
+        "fallback_from": fallback_from,
+        "verifier_model": verifier_model if mode == "swarm" else "",
+        "cross_verify": bool(cross_verify),
+        "worktree_path": str(wt_path) if wt_path else "",
+        "worktree_branch": wt_branch or "",
+        "base_sha": base_sha,
+        "base_branch": base_branch,
+        "base_dirty_files": base_dirty_files,
+        "resumed_from": resumed_from,
+        "created_at": now_iso(),
+        "created_ts": time.time(),
+        "brief_path": str(brief_path),
+        "pulse_path": str(pulse_path),
+    }
+    atomic_write_json(tdir / "meta.json", meta)
+    atomic_write_json(by_conv_dir() / f"{cid}.json", {"task_id": task_id, "task_dir": str(tdir)})
+
+    result = {
+        "status": "spawned",
+        "task_id": task_id,
+        "conversation_id": cid,
+        "link": f"[{conv_title}](conversation://{cid})",
+        "mode": mode,
+        "access": access,
+        "model": model,
+        "fallback_from": fallback_from or None,
+        "verifier_model": verifier_model if mode == "swarm" else None,
+        "cross_verify": bool(cross_verify),
+        "git_repo_root": str(git_repo_root) if git_repo_root else None,
+        "base_sha": base_sha or None,
+        "worktree_path": str(wt_path) if wt_path else None,
+        "worktree_branch": wt_branch,
+        "resumed_from": resumed_from or None,
+        "compute_target": compute_target or None,
+        "drifted_files": (remote_probe or {}).get("drifted_files") or [],
+        "pulse_path": str(pulse_path),
+        "preflight_warnings": preflight.get("warnings") or [],
+        "wait_command": f'python3 "{script_path}" wait {task_id}',
+    }
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_spawn(args: argparse.Namespace) -> int:
+    if args.brief_file:
+        brief_text = Path(args.brief_file).read_text(encoding="utf-8")
+    elif args.brief is not None:
+        brief_text = args.brief
+    elif not sys.stdin.isatty():
+        brief_text = sys.stdin.read()
+    else:
+        print("Error: provide --brief, --brief-file, or stdin.", file=sys.stderr)
+        return 2
+
+    return _execute_spawn(
+        title=args.title,
+        brief_text=brief_text,
+        mode=args.mode,
+        access=args.access,
+        raw_model=args.model,
+        raw_verifier_model=args.verifier_model,
+        cross_verify=bool(args.cross_verify),
+        fallback_model_raw=args.fallback_model,
+        worktree=bool(args.worktree),
+        compute_target=args.compute_target,
+        execution_target=args.target,
+        strict_sync=bool(args.strict_sync),
+        skip_preflight=bool(args.skip_preflight),
+        force=bool(args.force),
+        allow_nested=bool(args.allow_nested),
+        project_id_override=args.project_id,
+        cwd_override=args.cwd,
+    )
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    old_tdir = tasks_dir() / args.task_id
+    old_meta = read_json(old_tdir / "meta.json")
+    if not old_meta:
+        print(f"Error: unknown task_id `{args.task_id}`", file=sys.stderr)
+        return 2
+
+    old_cid = old_meta.get("conversation_id", "")
+    if old_meta.get("execution_target", "local") == "local" and old_cid and not args.force:
+        if not (old_tdir / "DONE.json").exists() and not (old_tdir / "STOPPED.json").exists():
+            snap = live_conversation_snapshot(old_cid)
+            if snap["any_running"]:
+                print(
+                    json.dumps(
+                        {
+                            "error": "task_still_running",
+                            "message": f"Task `{args.task_id}` is still running. Wait for it or pass --force.",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    file=sys.stderr,
+                )
+                return 3
+
+    reuse_wt_path: Path | None = None
+    reuse_wt_branch: str | None = None
+    inherited_base_sha: str | None = None
+    if args.reuse_worktree and old_meta.get("worktree_path"):
+        wt_str = str(old_meta["worktree_path"])
+        owner = find_active_worktree_owner(wt_str, exclude_task_id=args.task_id)
+        if owner and not args.force:
+            print(
+                json.dumps(
+                    {
+                        "error": "worktree_in_use",
+                        "message": f"Worktree `{wt_str}` is already in use by running task `{owner['task_id']}`.",
+                    },
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 3
+        reuse_wt_path = Path(wt_str)
+        reuse_wt_branch = str(old_meta.get("worktree_branch") or "")
+        inherited_base_sha = str(old_meta.get("base_sha") or "") or None
+
+    orig_brief_path = Path(old_meta.get("brief_path") or (old_tdir / "brief.md"))
+    orig_brief = orig_brief_path.read_text(encoding="utf-8") if orig_brief_path.exists() else ""
+    # Strip the auto-generated header above the first `---` if present
+    if "\n---\n" in orig_brief:
+        orig_brief = orig_brief.split("\n---\n", 1)[1].strip()
+
+    stopped = read_json(old_tdir / "STOPPED.json") or {}
+    done = read_json(old_tdir / "DONE.json") or {}
+    tr = summarize_transcript(old_cid) if old_meta.get("execution_target", "local") == "local" else {}
+
+    prior_lines = [
+        f"## Previous Attempt Context (`{args.task_id}`)",
+        f"- **Prior Status**: `{done.get('status') or stopped.get('error_class') or stopped.get('reason') or 'interrupted'}`",
+    ]
+    if stopped.get("error"):
+        prior_lines.append(f"- **Prior Error**: `{stopped['error'][:500]}`")
+    if done.get("open_questions"):
+        prior_lines.append(f"- **Prior Open Questions / Blockers**: {done['open_questions']}")
+    if done.get("summary"):
+        prior_lines.append(f"- **Prior Summary**: {done['summary']}")
+    elif stopped.get("last_assistant_text") or tr.get("last_assistant_text"):
+        excerpt = (stopped.get("last_assistant_text") or tr.get("last_assistant_text") or "")[:900]
+        prior_lines.append(f"- **Last Message Before Stop**:\n  > {excerpt.replace(chr(10), chr(10) + '  > ')}")
+    if tr.get("compaction_count"):
+        prior_lines.append(
+            f"- **Prior Telemetry**: compactions={tr['compaction_count']}, "
+            f"peak_context={tr.get('max_context_tokens', 0):,} tokens"
+        )
+
+    eff_repo_str = str(reuse_wt_path or old_meta.get("worktree_path") or old_meta.get("git_repo_root") or old_meta.get("cwd") or "")
+    if eff_repo_str and is_git_repo(Path(eff_repo_str)):
+        diff_stat = git_diff_stat(Path(eff_repo_str), str(old_meta.get("base_sha") or ""))
+        if diff_stat:
+            prior_lines.extend(["", "### Current Git State From Previous Attempt", "```text", diff_stat, "```"])
+
+    if args.note:
+        prior_lines.extend(["", "### Additional Steering Note", args.note.strip()])
+
+    combined_brief = (
+        "\n".join(prior_lines)
+        + "\n\n---\n\n## Original Task Brief\n\n"
+        + (orig_brief or "(original brief unavailable)")
+    )
+
+    return _execute_spawn(
+        title=args.title or f"Resume: {old_meta['title']}",
+        brief_text=combined_brief,
+        mode=args.mode or old_meta.get("mode", "swarm"),
+        access=old_meta.get("access", "rw"),
+        raw_model=args.model or old_meta.get("model", DEFAULT_MODEL),
+        raw_verifier_model=args.verifier_model or old_meta.get("verifier_model") or None,
+        cross_verify=bool(args.cross_verify or old_meta.get("cross_verify")),
+        fallback_model_raw=args.fallback_model,
+        worktree=False,
+        reuse_worktree_path=reuse_wt_path,
+        reuse_worktree_branch=reuse_wt_branch,
+        inherited_base_sha=inherited_base_sha,
+        resumed_from=args.task_id,
+        compute_target=args.compute_target or old_meta.get("compute_target") or None,
+        execution_target=args.target or (
+            old_meta.get("execution_target") if old_meta.get("execution_target", "local") != "local" else None
+        ),
+        skip_preflight=bool(args.skip_preflight),
+        force=bool(args.force),
+        project_id_override=old_meta.get("project_id") or None,
+        cwd_override=old_meta.get("cwd") or None,
+    )
+
+
+def cmd_complete(args: argparse.Namespace) -> int:
+    tdir = tasks_dir() / args.task_id
+    meta = read_json(tdir / "meta.json")
+    if not meta:
+        print(f"Error: unknown task_id `{args.task_id}`", file=sys.stderr)
+        return 2
+
+    workspace_root = Path(meta.get("cwd") or os.getcwd()).resolve()
+    cfg, _ = load_project_config(workspace_root)
+    wt_str = str(meta.get("worktree_path") or "").strip()
+    repo_str = str(meta.get("git_repo_root") or "").strip()
+    effective_repo = Path(wt_str) if wt_str else (Path(repo_str) if repo_str else None)
+    in_git = bool(effective_repo and is_git_repo(effective_repo))
+
+    base_sha = str(meta.get("base_sha") or "")
+    base_dirty_set = set(meta.get("base_dirty_files") or [])
+    head_sha = git_head_sha(effective_repo) if in_git and effective_repo else ""
+    commits_added = git_commits_since(effective_repo, base_sha, head_sha) if (in_git and effective_repo and base_sha and head_sha) else 0
+    dirty_files = git_dirty_files(effective_repo) if in_git and effective_repo else []
+    new_dirty_files = sorted(set(dirty_files) - base_dirty_set)
+    actual_files_changed = git_changed_files_since(effective_repo, base_sha) if in_git and effective_repo else []
+    claimed_files = [f.strip() for f in (args.files or "").split(",") if f.strip()]
+
+    cid = meta["conversation_id"]
+    snap = live_conversation_snapshot(cid)
+    tokens = collect_total_tokens(cid, snap["workers"])
+
+    cross_req = bool(meta.get("cross_verify"))
+    expected_verifier = str(meta.get("verifier_model") or "")
+    observed_worker_models = list(tokens.get("observed_worker_models") or [])
+    cross_verified = (not cross_req) or (expected_verifier in observed_worker_models)
+
+    contract_failures: list[dict[str, Any]] = []
+    gate_result: dict[str, Any] = {"configured": False, "passed": True, "cmd": "", "duration_s": 0.0, "output": ""}
+
+    if args.status == "ok":
+        # 1. Read-only mutation guard
+        if meta.get("access") == "ro" and in_git and not args.allow_dirty:
+            if new_dirty_files or (base_sha and head_sha and head_sha != base_sha):
+                contract_failures.append(
+                    {
+                        "code": "ro_mutation_violation",
+                        "message": "Read-only task mutated files or git HEAD.",
+                        "new_dirty_files": new_dirty_files[:20],
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                    }
+                )
+
+        # 2. Fail-closed dirty-tree guard (enforced in worktrees, or when require_clean_tree / --require-clean)
+        enforce_clean = bool(wt_str) or bool(cfg.get("require_clean_tree")) or bool(args.require_clean)
+        if meta.get("access") == "rw" and in_git and enforce_clean and not args.allow_dirty and dirty_files:
+            contract_failures.append(
+                {
+                    "code": "dirty_working_tree",
+                    "message": (
+                        "Uncommitted changes remain in git tree. Commit your changes cleanly "
+                        "before calling `complete --status ok` (or pass --allow-dirty if intentional)."
+                    ),
+                    "dirty_files": dirty_files[:20],
+                }
+            )
+
+        # 3. Cross-verify worker model attestation
+        if cross_req and meta.get("mode") == "swarm" and not args.allow_unverified and not cross_verified:
+            contract_failures.append(
+                {
+                    "code": "cross_verify_not_observed",
+                    "message": (
+                        f"Task required --cross-verify on `{expected_verifier}`, but no worker transcript "
+                        f"recorded turns on `{expected_verifier}` (observed worker models: {observed_worker_models}). "
+                        "Run `@verifier` on the requested verifier model before completing."
+                    ),
+                    "expected_verifier_model": expected_verifier,
+                    "observed_worker_models": observed_worker_models,
+                }
+            )
+
+        # 4. Pluggable project complete_gate_cmd
+        if not args.skip_gate and not contract_failures:
+            gate_result = run_complete_gate(
+                workspace_root=workspace_root,
+                effective_repo=effective_repo or workspace_root,
+                meta=meta,
+                config=cfg,
+                head_sha=head_sha,
+                changed_files=actual_files_changed or claimed_files,
+                status=args.status,
+            )
+            if gate_result["configured"] and not gate_result["passed"]:
+                contract_failures.append(
+                    {
+                        "code": "complete_gate_failed",
+                        "message": f"Project complete_gate_cmd failed (exit {gate_result.get('returncode')}).",
+                        "cmd": gate_result["cmd"],
+                        "output": gate_result["output"],
+                    }
+                )
+
+    if contract_failures:
+        print(
+            json.dumps(
+                {
+                    "error": "complete_contract_failed",
+                    "task_id": args.task_id,
+                    "failures": contract_failures,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 7
+
+    if args.report_file:
+        extra_report = Path(args.report_file).read_text(encoding="utf-8").strip()
+    else:
+        extra_report = ""
+
+    elapsed = round(time.time() - float(meta.get("created_ts", time.time())), 1)
+
+    attestation = {
+        "in_git": in_git,
+        "git_repo": str(effective_repo) if effective_repo else "",
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "commits_added": commits_added,
+        "dirty_tree": bool(dirty_files),
+        "dirty_files": dirty_files[:50],
+        "actual_files_changed": actual_files_changed[:100],
+        "claimed_files_changed": claimed_files,
+        "cross_verify_requested": cross_req,
+        "expected_verifier_model": expected_verifier if cross_req else "",
+        "observed_worker_models": observed_worker_models,
+        "cross_verify_verified": cross_verified,
+        "gate_configured": gate_result["configured"],
+        "gate_passed": gate_result["passed"],
+        "gate_cmd": gate_result["cmd"],
+        "gate_duration_s": gate_result["duration_s"],
+    }
+
+    done_payload = {
+        "schema_version": SCHEMA_VERSION,
+        "task_id": args.task_id,
+        "title": meta["title"],
+        "conversation_id": cid,
+        "status": args.status,
+        "summary": args.summary.strip(),
+        "verification": (args.verification or "").strip(),
+        "files_changed": actual_files_changed or claimed_files,
+        "claimed_files": claimed_files,
+        "decisions": (args.decisions or "").strip(),
+        "open_questions": (args.open_questions or "").strip(),
+        "worktree_branch": meta.get("worktree_branch") or "",
+        "worktree_path": meta.get("worktree_path") or "",
+        "resumed_from": meta.get("resumed_from") or "",
+        "elapsed_seconds": elapsed,
+        "completed_at": now_iso(),
+        "tokens": tokens,
+        "attestation": attestation,
+    }
+
+    report_lines = [
+        f"## Task Result: {meta['title']} (`{args.task_id}`)",
+        f"- **Status**: `{args.status}` | **Mode**: `{meta['mode']}` | **Duration**: {elapsed}s",
+        f"- **Session**: [[Swarmer] {meta['title']}](conversation://{cid})",
+    ]
+    if meta.get("worktree_branch"):
+        report_lines.append(
+            f"- **Worktree**: `{meta['worktree_path']}` (branch `{meta['worktree_branch']}`)"
+        )
+    if meta.get("resumed_from"):
+        report_lines.append(f"- **Resumed From**: `{meta['resumed_from']}`")
+    report_lines.append(
+        f"- **Models**: {', '.join(tokens['models_used']) or meta['model']} "
+        f"(workers: {tokens['workers_count']}, tokens: "
+        f"in={tokens['total_input_tokens']:,}, cache={tokens['total_cache_read_tokens']:,}, "
+        f"out={tokens['total_output_tokens']:,}, "
+        f"compactions={tokens['total_compactions']}, peak_ctx={tokens['max_context_tokens']:,})"
+    )
+
+    att_bits: list[str] = []
+    if in_git:
+        sha_span = f"`{base_sha[:9] or 'unborn'}..{head_sha[:9] or 'unborn'}` ({commits_added} commits)"
+        att_bits.append(f"git={sha_span}")
+        att_bits.append(f"dirty={len(dirty_files)}")
+    if cross_req:
+        att_bits.append(
+            f"cross_verify={'PASS' if cross_verified else 'BYPASSED'} ({expected_verifier})"
+        )
+    if gate_result["configured"]:
+        att_bits.append(f"gate=PASS ({gate_result['duration_s']}s)")
+    if att_bits:
+        report_lines.append(f"- **Attestation**: {' | '.join(att_bits)}")
+
+    report_lines.extend(["", "### Summary", args.summary.strip()])
+    if args.verification:
+        report_lines.extend(["", "### Verification", args.verification.strip()])
+
+    shown_files = actual_files_changed or claimed_files
+    if shown_files:
+        label = "### Files Changed (git-verified)" if actual_files_changed else "### Files Changed"
+        report_lines.extend(["", label, *[f"- `{fp}`" for fp in shown_files[:50]]])
+    if args.decisions:
+        report_lines.extend(["", "### Decisions Recorded", args.decisions.strip()])
+    if args.open_questions:
+        report_lines.extend(["", "### Open Questions / Blockers", args.open_questions.strip()])
+    if extra_report:
+        report_lines.extend(["", "### Details", extra_report])
+
+    report_text = "\n".join(report_lines) + "\n"
+    atomic_write_text(tdir / "report.md", report_text)
+    atomic_write_json(tdir / "DONE.json", done_payload)
+
+    pkey = meta.get("project_key")
+    if pkey and (args.decisions or args.status == "ok"):
+        append_memory_entry(
+            pkey,
+            f"- [{now_iso()[:10]}] **{meta['title']}** (`{args.status}`): "
+            + (args.decisions.strip() if args.decisions else args.summary.strip()[:200]),
+        )
+
+    if args.archive:
+        try:
+            conversation_rpc(
+                "UpdateConversation",
+                {"conversationId": cid, "annotations": {"archived": True}},
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    print(
+        json.dumps(
+            {
+                "recorded": True,
+                "schema_version": SCHEMA_VERSION,
+                "task_id": args.task_id,
+                "status": args.status,
+                "attestation": attestation,
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    tdir = tasks_dir() / args.task_id
+    meta = read_json(tdir / "meta.json")
+    if not meta:
+        print(f"Error: unknown task_id `{args.task_id}`", file=sys.stderr)
+        return 2
+
+    poll = max(1.0, float(args.poll))
+    timeout = float(args.timeout)
+
+    # Remote execution target path
+    exec_target = str(meta.get("execution_target") or "local")
+    if exec_target != "local":
+        workspace_root = Path(meta.get("cwd") or os.getcwd()).resolve()
+        cfg, _ = load_project_config(workspace_root)
+        target_cfg = get_target_config(cfg, exec_target)
+        rc, text = wait_remote_task(meta, target_cfg, tdir, poll=poll, timeout=timeout)
+        print(text)
+        _print_coordinator_health_hint()
+        return rc
+
+    cid = meta["conversation_id"]
+    idle_grace = (
+        float(args.idle_grace)
+        if args.idle_grace is not None
+        else (90.0 if meta.get("mode") == "swarm" else 30.0)
+    )
+    t_start = time.time()
+    all_idle_since: float | None = None
+
+    while True:
+        done_path = tdir / "DONE.json"
+        if done_path.exists():
+            report_path = tdir / "report.md"
+            if report_path.exists():
+                print(report_path.read_text(encoding="utf-8").strip())
+            else:
+                print(done_path.read_text(encoding="utf-8").strip())
+            _print_coordinator_health_hint()
+            return 0
+
+        snap = live_conversation_snapshot(cid)
+        stopped_path = tdir / "STOPPED.json"
+        if snap["any_running"]:
+            all_idle_since = None
+            if stopped_path.exists():
+                stopped_path.unlink(missing_ok=True)
+        else:
+            if stopped_path.exists():
+                stopped = read_json(stopped_path) or {}
+                _print_needs_attention(meta, snap, stopped)
+                _print_coordinator_health_hint()
+                return 4
+            latest_mtime = summarize_transcript(cid).get("mtime", 0.0)
+            for w in snap["workers"]:
+                wm = summarize_transcript(w["id"]).get("mtime", 0.0)
+                if wm > latest_mtime:
+                    latest_mtime = wm
+            recent_activity = (
+                (time.time() - latest_mtime) < min(20.0, idle_grace) if latest_mtime else False
+            )
+            if recent_activity:
+                all_idle_since = None
+            elif all_idle_since is None:
+                all_idle_since = time.time()
+            elif (time.time() - all_idle_since) >= idle_grace:
+                if done_path.exists():
+                    continue
+                tr = summarize_transcript(cid)
+                err_class, retry_s = classify_failure(
+                    "", "", tr.get("last_assistant_text", ""), tr.get("recent_errors")
+                )
+                if err_class == "quota_429" and retry_s and meta.get("model"):
+                    record_model_cooldown(meta["model"], retry_s, reason="quota_429", task_id=args.task_id)
+                synth_stopped = {
+                    "schema_version": SCHEMA_VERSION,
+                    "task_id": args.task_id,
+                    "reason": "all_agents_idle_without_complete",
+                    "error_class": err_class,
+                    "retry_after_seconds": retry_s,
+                    "last_assistant_text": tr.get("last_assistant_text", "")[:1500],
+                    "stopped_at": now_iso(),
+                }
+                atomic_write_json(stopped_path, synth_stopped)
+                _print_needs_attention(meta, snap, synth_stopped)
+                _print_coordinator_health_hint()
+                return 4
+
+        if (time.time() - t_start) >= timeout:
+            print(
+                f"## Task Wait Timed Out: {meta['title']} (`{args.task_id}`)\n"
+                f"- **Session**: [[Swarmer] {meta['title']}](conversation://{cid})\n"
+                f"- **Coordinator**: `{snap['coord_state']}` | "
+                f"**Active workers**: {snap['running_workers_count']}/{len(snap['workers'])}\n"
+                f"- Task is still running. Re-run `wait` or open the session link to inspect."
+            )
+            return 5
+
+        time.sleep(poll)
+
+
+def _print_needs_attention(
+    meta: dict[str, Any], snap: dict[str, Any], stopped: dict[str, Any] | None
+) -> None:
+    cid = meta["conversation_id"]
+    tr = summarize_transcript(cid)
+    tokens = collect_total_tokens(cid, snap["workers"])
+    elapsed = round(time.time() - float(meta.get("created_ts", time.time())), 1)
+    reason = (stopped or {}).get("reason") or "all_agents_idle_without_complete"
+    err_class = (stopped or {}).get("error_class") or classify_failure(
+        reason,
+        (stopped or {}).get("error", ""),
+        (stopped or {}).get("last_assistant_text") or tr.get("last_assistant_text", ""),
+        tr.get("recent_errors"),
+    )[0]
+    last_msg = (stopped or {}).get("last_assistant_text") or tr.get("last_assistant_text") or ""
+    if len(last_msg) > 1200:
+        last_msg = last_msg[:1200] + "\n...[truncated]"
+    script_path = Path(__file__).resolve()
+    resume_flag = " --reuse-worktree" if meta.get("worktree_path") else ""
+    lines = [
+        f"## Task Needs Attention: {meta['title']} (`{meta['task_id']}`)",
+        f"- **Status**: `needs_attention` | **Error Class**: `{err_class}` (`{reason}`) | **Duration**: {elapsed}s",
+        f"- **Session**: [[Swarmer] {meta['title']}](conversation://{cid})",
+        f"- **Coordinator**: `{snap['coord_state']}` | **Workers**: {len(snap['workers'])}",
+        f"- **Tokens**: in={tokens['total_input_tokens']:,}, "
+        f"cache={tokens['total_cache_read_tokens']:,}, out={tokens['total_output_tokens']:,}, "
+        f"compactions={tokens['total_compactions']}, peak_ctx={tokens['max_context_tokens']:,}",
+        f'- **Clean Resume**: `python3 "{script_path}" resume {meta["task_id"]}{resume_flag}`',
+    ]
+    if (stopped or {}).get("error"):
+        lines.append(f"- **Error**: `{stopped['error']}`")
+    if err_class == "quota_429":
+        lines.append(
+            f"- **Cooldown**: Shared 429 cooldown recorded for `{meta.get('model')}`. "
+            "Resume with `--fallback-model neon-xhigh` or wait for cooldown expiry."
+        )
+    if last_msg:
+        lines.extend(["", "### Last Message From Child Session", last_msg])
+    else:
+        lines.append(
+            "\nChild session went idle before calling `complete`. "
+            "It may be waiting for user permission/input — open the session link to inspect."
+        )
+    print("\n".join(lines))
+
+
+def _print_coordinator_health_hint() -> None:
+    my_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if not my_cid:
+        return
+    tr = summarize_transcript(my_cid)
+    ctx = tr.get("last_context_tokens", 0)
+    if ctx >= CONTEXT_WARN_TOKENS:
+        print(
+            f"\n> [Swarmer Context Health] Mega-Coordinator context is at ~{ctx:,} tokens "
+            f"(threshold {CONTEXT_WARN_TOKENS:,}, compactions={tr.get('compaction_count', 0)}). "
+            "Consider suggesting `/compact` to the user soon."
+        )
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    repo_root = Path(args.cwd or os.getcwd()).resolve()
+    cfg, _ = load_project_config(repo_root)
+    pkey = project_key(args.project_id, str(repo_root))
+
+    candidates: list[tuple[Path, dict[str, Any]]] = []
+    if args.task_id:
+        tdir = tasks_dir() / args.task_id
+        meta = read_json(tdir / "meta.json")
+        if not meta:
+            print(f"Error: unknown task_id `{args.task_id}`", file=sys.stderr)
+            return 2
+        candidates.append((tdir, meta))
+    elif args.done:
+        for tdir in sorted(tasks_dir().iterdir()):
+            if not tdir.is_dir():
+                continue
+            if not ((tdir / "DONE.json").exists() or (tdir / "STOPPED.json").exists()):
+                continue
+            meta = read_json(tdir / "meta.json")
+            if not meta or not meta.get("worktree_path"):
+                continue
+            if args.all_projects or meta.get("project_key") == pkey:
+                candidates.append((tdir, meta))
+    else:
+        print("Error: pass <task_id> or --done.", file=sys.stderr)
+        return 2
+
+    results: list[dict[str, Any]] = []
+    removed_count = 0
+    skipped_count = 0
+    freed_bytes = 0
+
+    for tdir, meta in candidates:
+        # Never clean up a task that is still actively running
+        cid = meta.get("conversation_id", "")
+        if (
+            meta.get("execution_target", "local") == "local"
+            and cid
+            and not (tdir / "DONE.json").exists()
+            and not (tdir / "STOPPED.json").exists()
+        ):
+            snap = live_conversation_snapshot(cid)
+            if snap["any_running"]:
+                results.append({"task_id": meta["task_id"], "action": "skipped_running"})
+                skipped_count += 1
+                continue
+
+        res = cleanup_worktree(meta, cfg, force=bool(args.force), dry_run=bool(args.dry_run))
+        results.append(res)
+        if res.get("action") == "removed":
+            removed_count += 1
+            freed_bytes += int(res.get("freed_bytes") or 0)
+            meta["worktree_cleaned_at"] = now_iso()
+            atomic_write_json(tdir / "meta.json", meta)
+        elif res.get("action") != "already_clean":
+            skipped_count += 1
+
+    print(
+        json.dumps(
+            {
+                "dry_run": bool(args.dry_run),
+                "removed_count": removed_count,
+                "skipped_count": skipped_count,
+                "freed_bytes": freed_bytes,
+                "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+                "results": results,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    repo_root = Path(args.cwd or os.getcwd()).resolve()
+    cfg, _ = load_project_config(repo_root)
+    pkey = project_key(args.project_id, str(repo_root))
+    items: list[dict[str, Any]] = []
+    for tdir in sorted(tasks_dir().iterdir(), reverse=True):
+        if not tdir.is_dir():
+            continue
+        meta = read_json(tdir / "meta.json")
+        if not meta:
+            continue
+        if not args.all_projects and meta.get("project_key") != pkey:
+            continue
+        done = read_json(tdir / "DONE.json")
+        stopped = read_json(tdir / "STOPPED.json")
+        exec_target = meta.get("execution_target", "local")
+        error_class = None
+        compactions = None
+        max_ctx = None
+        if done:
+            state = f"done:{done.get('status', 'ok')}"
+            tok = done.get("tokens") or {}
+            compactions = tok.get("total_compactions")
+            max_ctx = tok.get("max_context_tokens")
+        elif stopped:
+            error_class = stopped.get("error_class") or stopped.get("reason", "unknown")
+            state = f"stopped:{error_class}"
+        elif exec_target != "local":
+            state = f"running_remote:{exec_target}"
+        else:
+            snap = live_conversation_snapshot(meta["conversation_id"])
+            if snap["any_running"]:
+                state = (
+                    f"running (coord={snap['coord_state']}, "
+                    f"workers={snap['running_workers_count']}/{len(snap['workers'])})"
+                )
+            else:
+                state = f"idle_no_report (workers={len(snap['workers'])})"
+        items.append(
+            {
+                "task_id": meta["task_id"],
+                "title": meta["title"],
+                "mode": meta["mode"],
+                "access": meta["access"],
+                "model": meta["model"],
+                "execution_target": exec_target,
+                "state": state,
+                "error_class": error_class,
+                "compactions": compactions,
+                "max_context_tokens": max_ctx,
+                "conversation_id": meta["conversation_id"],
+                "link": (
+                    f"[[Swarmer] {meta['title']}](conversation://{meta['conversation_id']})"
+                    if exec_target == "local"
+                    else None
+                ),
+                "worktree_branch": meta.get("worktree_branch") or None,
+                "worktree_cleaned": bool(meta.get("worktree_cleaned_at")),
+                "created_at": meta.get("created_at"),
+            }
+        )
+        if len(items) >= args.limit:
+            break
+
+    my_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    my_tr = summarize_transcript(my_cid) if my_cid else {}
+    my_ctx = my_tr.get("last_context_tokens", 0)
+    invs = read_invariants(pkey)
+    out: dict[str, Any] = {
+        "project_key": pkey,
+        "coordinator_context_tokens": my_ctx,
+        "coordinator_compactions": my_tr.get("compaction_count", 0),
+        "coordinator_context_warning": my_ctx >= CONTEXT_WARN_TOKENS,
+        "invariants_file": str(invariants_path(pkey)),
+        "invariants_count": len(invs),
+        "memory_file": str(memory_path(pkey)),
+        "memory_exists": memory_path(pkey).exists(),
+        "active_cooldowns": list_active_cooldowns(),
+        "tasks": items,
+    }
+    if args.all_targets:
+        out["targets"] = probe_all_targets(cfg, repo_root)
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_targets(args: argparse.Namespace) -> int:
+    repo_root = Path(args.cwd or os.getcwd()).resolve()
+    cfg, cfg_dir = load_project_config(repo_root)
+    if args.target:
+        tcfg = get_target_config(cfg, args.target)
+        res = [probe_target(args.target, tcfg, repo_root)]
+    else:
+        res = probe_all_targets(cfg, repo_root)
+    print(
+        json.dumps(
+            {
+                "config_dir": str(cfg_dir) if cfg_dir else None,
+                "targets_count": len(res),
+                "targets": res,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    tdir = tasks_dir() / args.task_id
+    meta = read_json(tdir / "meta.json")
+    if not meta:
+        print(f"Error: unknown task_id `{args.task_id}`", file=sys.stderr)
+        return 2
+    cid = meta["conversation_id"]
+    exec_target = meta.get("execution_target", "local")
+    if exec_target == "local":
+        snap = live_conversation_snapshot(cid)
+        tr = summarize_transcript(cid)
+        tokens = collect_total_tokens(cid, snap["workers"])
+        link = f"[[Swarmer] {meta['title']}](conversation://{cid})"
+    else:
+        snap = {"execution_target": exec_target, "remote_pid": meta.get("remote_pid")}
+        tr = {"last_assistant_text": ""}
+        tokens = {}
+        link = None
+    done = read_json(tdir / "DONE.json")
+    stopped = read_json(tdir / "STOPPED.json")
+    out = {
+        "meta": meta,
+        "link": link,
+        "live": snap,
+        "tokens": tokens,
+        "done": done,
+        "stopped": stopped,
+        "last_assistant_text": tr["last_assistant_text"][:1500],
+    }
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_memory(args: argparse.Namespace) -> int:
+    pkey = project_key(args.project_id, args.cwd)
+    mpath = memory_path(pkey)
+    ipath = invariants_path(pkey)
+    if args.mem_action == "show":
+        sections: list[str] = []
+        if ipath.exists():
+            sections.append(ipath.read_text(encoding="utf-8").strip())
+        if mpath.exists():
+            sections.append(mpath.read_text(encoding="utf-8").strip())
+        if not sections:
+            print("(no pinned invariants or rolling project memory recorded yet)")
+        else:
+            print("\n\n---\n\n".join(sections))
+        return 0
+    if args.mem_action == "add":
+        if not args.note.strip():
+            print("Error: provide a note to add.", file=sys.stderr)
+            return 2
+        append_memory_entry(pkey, f"- [{now_iso()[:10]}] {args.note.strip()}")
+        print(json.dumps({"updated": str(mpath)}))
+        return 0
+    if args.mem_action == "pin":
+        added, path = pin_invariant(pkey, args.note)
+        print(
+            json.dumps(
+                {
+                    "pinned": added,
+                    "duplicate": not added,
+                    "invariants_file": str(path),
+                    "total_invariants": len(read_invariants(pkey)),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    if args.mem_action == "unpin":
+        removed = unpin_invariant(pkey, args.note)
+        print(
+            json.dumps(
+                {
+                    "removed_count": len(removed),
+                    "removed": removed,
+                    "remaining_invariants": len(read_invariants(pkey)),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    if args.mem_action == "clear":
+        if mpath.exists():
+            mpath.unlink()
+        cleared_inv = False
+        if args.include_invariants and ipath.exists():
+            ipath.unlink()
+            cleared_inv = True
+        print(json.dumps({"cleared_memory": str(mpath), "cleared_invariants": cleared_inv}))
+        return 0
+    return 2
+
+
+def cmd_cooldown(args: argparse.Namespace) -> int:
+    if args.cd_action == "show":
+        print(json.dumps({"active_cooldowns": list_active_cooldowns()}, indent=2))
+        return 0
+    if args.cd_action == "clear":
+        model = resolve_model(args.model) if args.model else None
+        cnt = clear_model_cooldown(model)
+        print(json.dumps({"cleared_count": cnt, "model": model or "all"}))
+        return 0
+    return 2
+
+
+def cmd_archive(args: argparse.Namespace) -> int:
+    archived: list[str] = []
+    targets: list[dict[str, Any]] = []
+    if args.task_id:
+        meta = read_json(tasks_dir() / args.task_id / "meta.json")
+        if not meta:
+            print(f"Error: unknown task_id `{args.task_id}`", file=sys.stderr)
+            return 2
+        targets.append(meta)
+    elif args.done:
+        pkey = project_key(args.project_id, args.cwd)
+        for tdir in sorted(tasks_dir().iterdir()):
+            if not tdir.is_dir() or not (tdir / "DONE.json").exists():
+                continue
+            meta = read_json(tdir / "meta.json")
+            if meta and (args.all_projects or meta.get("project_key") == pkey):
+                targets.append(meta)
+    else:
+        print("Error: pass <task_id> or --done.", file=sys.stderr)
+        return 2
+
+    for meta in targets:
+        if meta.get("execution_target", "local") != "local":
+            continue
+        cid = meta["conversation_id"]
+        try:
+            conversation_rpc(
+                "UpdateConversation",
+                {"conversationId": cid, "annotations": {"archived": True}},
+            )
+            archived.append(meta["task_id"])
+        except Exception as exc:  # noqa: BLE001
+            print(f"Warning: could not archive {meta['task_id']}: {exc}", file=sys.stderr)
+
+    print(json.dumps({"archived_count": len(archived), "task_ids": archived}, indent=2))
+    return 0
+
+
+def cmd_models(_args: argparse.Namespace) -> int:
+    print(
+        json.dumps(
+            {
+                "default_model": DEFAULT_MODEL,
+                "default_verifier_model": DEFAULT_VERIFIER_MODEL,
+                "cross_verify_model": CROSS_VERIFIER_MODEL,
+                "aliases": MODEL_ALIASES,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="swarmer",
+        description="Swarmer v1.1 Mega-Coordinator CLI for Google Antigravity.",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("spawn", help="Create a fresh Swarm or single-agent Antigravity session.")
+    sp.add_argument("--title", required=True, help="Short descriptive task title.")
+    sp.add_argument("--brief", help="Self-contained task brief text.")
+    sp.add_argument("--brief-file", help="Path to a markdown file containing the task brief.")
+    sp.add_argument("--mode", choices=["swarm", "single"], default="swarm")
+    sp.add_argument("--access", choices=["rw", "ro"], default="rw")
+    sp.add_argument("--model", default=DEFAULT_MODEL, help="Model ID or alias (default: gemini-helium-xhigh).")
+    sp.add_argument("--fallback-model", help="Fallback model if primary model is in 429 cooldown.")
+    sp.add_argument("--verifier-model", help="Verifier worker model ID or alias (swarm mode).")
+    sp.add_argument(
+        "--cross-verify",
+        action="store_true",
+        help="Pin @verifier to Gemini Neon (XHigh) and enforce worker-model attestation on complete.",
+    )
+    sp.add_argument("--worktree", action="store_true", help="Create an isolated git worktree for parallel writes.")
+    sp.add_argument(
+        "--compute-target",
+        help="Remote target name from .swarmer.json to pre-flight and inject into pulse.md (local execution).",
+    )
+    sp.add_argument(
+        "--target",
+        help="Remote target name from .swarmer.json to execute the session on via `agy -p --server` over SSH.",
+    )
+    sp.add_argument(
+        "--strict-sync",
+        action="store_true",
+        help="Fail spawn if any remote target `sync_files` have drifted.",
+    )
+    sp.add_argument("--skip-preflight", action="store_true", help="Skip local/remote resource pre-flight checks.")
+    sp.add_argument("--force", action="store_true", help="Bypass write lock, pre-flight, and cooldown blocks.")
+    sp.add_argument("--allow-nested", action="store_true", help=argparse.SUPPRESS)
+    sp.add_argument("--project-id", help="Override ANTIGRAVITY_PROJECT_ID.")
+    sp.add_argument("--cwd", help="Workspace directory path.")
+    sp.set_defaults(func=cmd_spawn)
+
+    rs = sub.add_parser("resume", help="Spawn a clean-context continuation of a stopped/failed/partial task.")
+    rs.add_argument("task_id", help="Previous task_id to resume.")
+    rs.add_argument("--reuse-worktree", action="store_true", help="Reuse the previous task's existing git worktree.")
+    rs.add_argument("--note", default="", help="Additional steering note for the continuation session.")
+    rs.add_argument("--title", help="Override title for the resumed task.")
+    rs.add_argument("--mode", choices=["swarm", "single"], help="Override execution mode.")
+    rs.add_argument("--model", help="Override model ID or alias.")
+    rs.add_argument("--fallback-model", help="Fallback model if primary model is in 429 cooldown.")
+    rs.add_argument("--verifier-model", help="Override verifier model.")
+    rs.add_argument("--cross-verify", action="store_true")
+    rs.add_argument("--compute-target", help="Override compute target.")
+    rs.add_argument("--target", help="Override execution target.")
+    rs.add_argument("--skip-preflight", action="store_true")
+    rs.add_argument("--force", action="store_true")
+    rs.set_defaults(func=cmd_resume)
+
+    wt = sub.add_parser("wait", help="Wait for a spawned task to finish (run as a background command).")
+    wt.add_argument("task_id", help="Task ID returned by spawn or resume.")
+    wt.add_argument("--poll", type=float, default=2.0, help="Poll interval seconds (default: 2).")
+    wt.add_argument("--timeout", type=float, default=3600.0, help="Max wait seconds (default: 3600).")
+    wt.add_argument(
+        "--idle-grace",
+        type=float,
+        default=None,
+        help="Seconds all agents must remain IDLE with no DONE marker before flagging needs_attention.",
+    )
+    wt.set_defaults(func=cmd_wait)
+
+    cp = sub.add_parser("complete", help="Record verifiable structured completion report from a child session.")
+    cp.add_argument("task_id", help="Task ID assigned to this session.")
+    cp.add_argument("--status", choices=["ok", "partial", "blocked", "failed"], default="ok")
+    cp.add_argument("--summary", required=True, help="Concise 2-5 sentence summary of outcomes.")
+    cp.add_argument("--verification", default="", help="Exact commands/tests run and results.")
+    cp.add_argument("--files", default="", help="Comma-separated list of modified/created files.")
+    cp.add_argument("--decisions", default="", help="Key architectural decisions to save in project memory.")
+    cp.add_argument("--open-questions", default="", help="Remaining blockers or questions for user.")
+    cp.add_argument("--report-file", help="Optional path to extra markdown report details.")
+    cp.add_argument("--archive", action="store_true", help="Archive child session upon completion.")
+    cp.add_argument("--require-clean", action="store_true", help="Enforce clean git tree even outside a worktree.")
+    cp.add_argument("--allow-dirty", action="store_true", help="Bypass dirty-tree / ro-mutation guards.")
+    cp.add_argument("--allow-unverified", action="store_true", help="Bypass cross-verify worker model attestation.")
+    cp.add_argument("--skip-gate", action="store_true", help="Bypass optional .swarmer.json complete_gate_cmd.")
+    cp.set_defaults(func=cmd_complete)
+
+    cl = sub.add_parser("cleanup", help="Safely remove merged/clean worktrees and reclaim disk space.")
+    cl.add_argument("task_id", nargs="?", help="Specific task_id to clean up.")
+    cl.add_argument("--done", action="store_true", help="Clean up all completed/stopped tasks with worktrees.")
+    cl.add_argument("--force", action="store_true", help="Remove even dirty or unmerged worktrees/branches.")
+    cl.add_argument("--dry-run", action="store_true", help="Show what would be removed without deleting.")
+    cl.add_argument("--all-projects", action="store_true")
+    cl.add_argument("--project-id")
+    cl.add_argument("--cwd")
+    cl.set_defaults(func=cmd_cleanup)
+
+    st = sub.add_parser("status", help="List tasks, cooldowns, memory health, and optional remote targets.")
+    st.add_argument("--limit", type=int, default=15)
+    st.add_argument("--all-projects", action="store_true")
+    st.add_argument("--all-targets", action="store_true", help="Probe all remote targets from .swarmer.json.")
+    st.add_argument("--project-id")
+    st.add_argument("--cwd")
+    st.set_defaults(func=cmd_status)
+
+    tg = sub.add_parser("targets", help="Probe remote SSH targets from .swarmer.json for health and drift.")
+    tg.add_argument("--target", help="Probe only a specific target name.")
+    tg.add_argument("--cwd")
+    tg.set_defaults(func=cmd_targets)
+
+    ins = sub.add_parser("inspect", help="Inspect a specific task's live state, workers, tokens, and attestation.")
+    ins.add_argument("task_id")
+    ins.set_defaults(func=cmd_inspect)
+
+    mem = sub.add_parser("memory", help="Manage pinned invariants and rolling project architectural memory.")
+    mem.add_argument("mem_action", choices=["show", "add", "pin", "unpin", "clear"])
+    mem.add_argument("note", nargs="?", default="")
+    mem.add_argument("--include-invariants", action="store_true", help="Also clear pinned invariants on `clear`.")
+    mem.add_argument("--project-id")
+    mem.add_argument("--cwd")
+    mem.set_defaults(func=cmd_memory)
+
+    cd_p = sub.add_parser("cooldown", help="Inspect or clear shared model 429 cooldowns.")
+    cd_p.add_argument("cd_action", choices=["show", "clear"], nargs="?", default="show")
+    cd_p.add_argument("--model", help="Specific model to clear (default: all).")
+    cd_p.set_defaults(func=cmd_cooldown)
+
+    ar = sub.add_parser("archive", help="Archive completed Swarmer conversations to tidy the sidebar.")
+    ar.add_argument("task_id", nargs="?")
+    ar.add_argument("--done", action="store_true", help="Archive all completed tasks for this project.")
+    ar.add_argument("--all-projects", action="store_true")
+    ar.add_argument("--project-id")
+    ar.add_argument("--cwd")
+    ar.set_defaults(func=cmd_archive)
+
+    md = sub.add_parser("models", help="List supported model aliases and defaults.")
+    md.set_defaults(func=cmd_models)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except RuntimeError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
