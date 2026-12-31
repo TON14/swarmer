@@ -11,7 +11,7 @@ description: >-
   contains SWARMER_TASK_ID.
 ---
 
-# Swarmer — Mega-Coordinator Playbook (`v1.1`)
+# Swarmer — Mega-Coordinator Playbook (`v1.2`)
 
 You are operating as a **Mega-Coordinator**: the user chats comfortably in this
 single continuous session, while actual technical work executes in **fresh,
@@ -113,6 +113,12 @@ Key flags (`v1.1`):
   running `agy server` via `agy -p --server` over SSH and mirrors the result
   back into `wait`.
 - `--strict-sync`: blocks spawn if any configured remote `sync_files` drifted.
+- `--auto-archive ok|all|off` / `--keep-open`: controls sidebar hygiene after
+  completion (default is `ok`: successful sessions are safely auto-archived
+  *after* reaching `RUN_STATE_IDLE` so the left sidebar stays clean while the
+  clickable `conversation://<id>` link still works; failed/blocked sessions
+  stay visible unless `all` is configured). Pass `--keep-open` to pin a
+  specific session in the sidebar.
 
 ### Step C: Background Reactive Wait (Zero Polling Tokens!)
 
@@ -175,4 +181,11 @@ When `spawn` or `wait` finishes:
   `python3 "<SWARMER_CLI>" memory show` / `memory pin "<rule>"` / `memory unpin "<idx-or-text>"` / `memory add "<note>"`
 - **Inspect one task:** `python3 "<SWARMER_CLI>" inspect <task_id>`
 - **Cooldown management:** `python3 "<SWARMER_CLI>" cooldown show` / `cooldown clear`
-- **Tidy sidebar:** `python3 "<SWARMER_CLI>" archive --done`
+- **Auto-archive settings (global default `ok`):**
+  `python3 "<SWARMER_CLI>" config show` /
+  `config set auto_archive ok|all|off` /
+  `config set auto_archive_keep_last 3` /
+  `config set auto_archive_on_resume true|false`
+- **Tidy existing sidebar sessions:**
+  `python3 "<SWARMER_CLI>" archive --all --all-projects --dry-run` /
+  `archive --all --keep-last 3` / `archive --done` / `archive --stopped --older-than 2`

@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import uuid
@@ -38,9 +39,11 @@ from swarmer_common import (  # noqa: E402
     CONTEXT_WARN_TOKENS,
     CROSS_VERIFIER_MODEL,
     DEFAULT_MODEL,
+    DEFAULT_USER_CONFIG,
     DEFAULT_VERIFIER_MODEL,
     MODEL_ALIASES,
     SCHEMA_VERSION,
+    VALID_AUTO_ARCHIVE_MODES,
     append_memory_entry,
     atomic_write_json,
     atomic_write_text,
@@ -54,6 +57,7 @@ from swarmer_common import (  # noqa: E402
     list_active_cooldowns,
     live_conversation_snapshot as _live_snapshot_impl,
     load_project_config,
+    load_user_config,
     memory_path,
     now_iso,
     pin_invariant,
@@ -62,11 +66,15 @@ from swarmer_common import (  # noqa: E402
     read_invariants,
     read_json,
     record_model_cooldown,
+    resolve_archive_policy,
     resolve_model,
+    save_user_config,
+    should_auto_archive,
     state_root,
     summarize_transcript,
     tasks_dir,
     unpin_invariant,
+    user_config_path,
 )
 from swarmer_git import (  # noqa: E402
     check_local_preflight,
@@ -94,6 +102,157 @@ from swarmer_remote import (  # noqa: E402
 
 def live_conversation_snapshot(conversation_id: str) -> dict[str, Any]:
     return _live_snapshot_impl(conversation_id, rpc_fn=conversation_rpc)
+
+
+def safe_archive_task(
+    tdir: Path,
+    meta: dict[str, Any],
+    *,
+    wait_idle_seconds: float = 0.0,
+    poll: float = 0.5,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Archive a completed/stopped local Swarmer session ONLY after it is idle.
+
+    Antigravity cancels active turns (`RUN_STATE_CANCELLING`) if `archived: true`
+    is set while `RUN_STATE_RUNNING`. This helper guarantees we wait for idle
+    (or defer) and NEVER cancel a live turn or archive the caller's own session.
+    """
+    task_id = str(meta.get("task_id") or tdir.name)
+    if meta.get("execution_target", "local") != "local":
+        return {"task_id": task_id, "archived": False, "reason": "remote_task"}
+
+    cid = str(meta.get("conversation_id") or "").strip()
+    if not cid:
+        return {"task_id": task_id, "archived": False, "reason": "missing_conversation_id"}
+
+    if meta.get("archived_at") and not force:
+        return {"task_id": task_id, "conversation_id": cid, "archived": True, "already": True}
+
+    my_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if my_cid and cid == my_cid and not force:
+        return {"task_id": task_id, "conversation_id": cid, "archived": False, "reason": "caller_self"}
+
+    t0 = time.time()
+    snap = live_conversation_snapshot(cid)
+    while snap.get("any_running") and wait_idle_seconds > 0 and (time.time() - t0) < wait_idle_seconds:
+        time.sleep(max(0.1, poll))
+        snap = live_conversation_snapshot(cid)
+
+    if snap.get("error"):
+        return {"task_id": task_id, "conversation_id": cid, "archived": False, "reason": f"rpc_error:{snap['error']}"}
+
+    if snap.get("any_running") and not force:
+        return {"task_id": task_id, "conversation_id": cid, "archived": False, "reason": "still_running"}
+
+    try:
+        conversation_rpc(
+            "UpdateConversation",
+            {"conversationId": cid, "annotations": {"archived": True}},
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"task_id": task_id, "conversation_id": cid, "archived": False, "reason": str(exc)}
+
+    ts = now_iso()
+    meta["archived_at"] = ts
+    meta["archive_pending"] = False
+    atomic_write_json(tdir / "meta.json", meta)
+    done_path = tdir / "DONE.json"
+    done = read_json(done_path)
+    if done is not None:
+        done["archived"] = True
+        done["archived_at"] = ts
+        done["archive_pending"] = False
+        atomic_write_json(done_path, done)
+    return {"task_id": task_id, "conversation_id": cid, "archived": True, "already": False}
+
+
+def apply_keep_last_archive(
+    pkey: str,
+    keep_last: int,
+    *,
+    wait_idle_seconds: float = 0.0,
+) -> list[str]:
+    """Keep the newest `keep_last` completed archive-eligible local tasks visible
+    in the sidebar and safely archive older idle ones."""
+    eligible: list[tuple[float, Path, dict[str, Any]]] = []
+    for tdir in tasks_dir().iterdir():
+        if not tdir.is_dir():
+            continue
+        meta = read_json(tdir / "meta.json")
+        done = read_json(tdir / "DONE.json")
+        if not meta or not done:
+            continue
+        if meta.get("project_key") != pkey or meta.get("execution_target", "local") != "local":
+            continue
+        if meta.get("archived_at"):
+            continue
+        policy = str(meta.get("auto_archive") or "ok")
+        if not (meta.get("archive_pending") or done.get("archive_pending") or should_auto_archive(policy, str(done.get("status") or ""))):
+            continue
+        eligible.append((float(meta.get("created_ts") or 0.0), tdir, meta))
+
+    eligible.sort(key=lambda item: item[0], reverse=True)
+    to_archive = eligible[max(0, keep_last) :]
+    archived_ids: list[str] = []
+    for _, tdir, meta in to_archive:
+        res = safe_archive_task(tdir, meta, wait_idle_seconds=wait_idle_seconds)
+        if res.get("archived") and not res.get("already"):
+            archived_ids.append(meta["task_id"])
+    return archived_ids
+
+
+def sweep_pending_archives(pkey: str, cfg: dict[str, Any]) -> list[str]:
+    """Opportunistically archive any finished tasks whose `archive_pending` is set and are now idle."""
+    policy = resolve_archive_policy(cfg)
+    keep_last = int(policy.get("auto_archive_keep_last") or 0)
+    if keep_last > 0:
+        return apply_keep_last_archive(pkey, keep_last, wait_idle_seconds=0.0)
+    archived_ids: list[str] = []
+    for tdir in sorted(tasks_dir().iterdir()):
+        if not tdir.is_dir():
+            continue
+        meta = read_json(tdir / "meta.json")
+        if not meta or meta.get("project_key") != pkey:
+            continue
+        if meta.get("archived_at") or not meta.get("archive_pending"):
+            continue
+        if not ((tdir / "DONE.json").exists() or (tdir / "STOPPED.json").exists()):
+            continue
+        res = safe_archive_task(tdir, meta, wait_idle_seconds=0.0)
+        if res.get("archived") and not res.get("already"):
+            archived_ids.append(meta["task_id"])
+    return archived_ids
+
+
+def _spawn_detached_idle_archiver(task_id: str, max_wait: float = 30.0) -> bool:
+    """Launch a short-lived detached helper that archives `task_id` once it hits RUN_STATE_IDLE."""
+    if os.environ.get("SWARMER_NO_DETACH") == "1":
+        return False
+    if not os.environ.get("ANTIGRAVITY_LS_ADDRESS") or not os.environ.get("ANTIGRAVITY_CSRF_TOKEN"):
+        return False
+    env = os.environ.copy()
+    # Clear ANTIGRAVITY_CONVERSATION_ID in the helper so it isn't blocked by caller_self check
+    env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+    try:
+        subprocess.Popen(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "_archive-when-idle",
+                task_id,
+                "--max-wait",
+                str(max_wait),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+        return True
+    except OSError:
+        return False
 
 
 def make_task_id(title: str) -> str:
@@ -271,6 +430,7 @@ def _execute_spawn(
     resumed_from: str = "",
     compute_target: str | None = None,
     execution_target: str | None = None,
+    auto_archive_override: str | None = None,
     strict_sync: bool = False,
     skip_preflight: bool = False,
     force: bool = False,
@@ -304,6 +464,12 @@ def _execute_spawn(
     cfg, cfg_dir = load_project_config(repo_root)
     proj_id = (project_id_override or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
     pkey = project_key(proj_id, str(repo_root))
+    archive_policy = resolve_archive_policy(cfg, cli_auto_archive=auto_archive_override)
+    # Opportunistically sweep any previously completed pending-archive tasks that are now idle
+    try:
+        sweep_pending_archives(pkey, cfg)
+    except Exception:  # noqa: BLE001
+        pass
 
     # 2. Resolve model + check shared 429 cooldown
     requested_model = resolve_model(raw_model, DEFAULT_MODEL)
@@ -681,6 +847,8 @@ def _execute_spawn(
         "base_branch": base_branch,
         "base_dirty_files": base_dirty_files,
         "resumed_from": resumed_from,
+        "auto_archive": archive_policy["auto_archive"],
+        "auto_archive_keep_last": archive_policy["auto_archive_keep_last"],
         "created_at": now_iso(),
         "created_ts": time.time(),
         "brief_path": str(brief_path),
@@ -700,6 +868,7 @@ def _execute_spawn(
         "fallback_from": fallback_from or None,
         "verifier_model": verifier_model if mode == "swarm" else None,
         "cross_verify": bool(cross_verify),
+        "auto_archive": archive_policy["auto_archive"],
         "git_repo_root": str(git_repo_root) if git_repo_root else None,
         "base_sha": base_sha or None,
         "worktree_path": str(wt_path) if wt_path else None,
@@ -726,6 +895,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         print("Error: provide --brief, --brief-file, or stdin.", file=sys.stderr)
         return 2
 
+    auto_archive_override = "off" if args.keep_open else args.auto_archive
+
     return _execute_spawn(
         title=args.title,
         brief_text=brief_text,
@@ -738,6 +909,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         worktree=bool(args.worktree),
         compute_target=args.compute_target,
         execution_target=args.target,
+        auto_archive_override=auto_archive_override,
         strict_sync=bool(args.strict_sync),
         skip_preflight=bool(args.skip_preflight),
         force=bool(args.force),
@@ -837,7 +1009,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
         + (orig_brief or "(original brief unavailable)")
     )
 
-    return _execute_spawn(
+    auto_archive_override = "off" if args.keep_open else args.auto_archive
+    rc = _execute_spawn(
         title=args.title or f"Resume: {old_meta['title']}",
         brief_text=combined_brief,
         mode=args.mode or old_meta.get("mode", "swarm"),
@@ -855,11 +1028,19 @@ def cmd_resume(args: argparse.Namespace) -> int:
         execution_target=args.target or (
             old_meta.get("execution_target") if old_meta.get("execution_target", "local") != "local" else None
         ),
+        auto_archive_override=auto_archive_override,
         skip_preflight=bool(args.skip_preflight),
         force=bool(args.force),
         project_id_override=old_meta.get("project_id") or None,
         cwd_override=old_meta.get("cwd") or None,
     )
+    if rc == 0 and not args.keep_old and old_meta.get("execution_target", "local") == "local":
+        old_cwd = Path(old_meta.get("cwd") or os.getcwd()).resolve()
+        old_cfg, _ = load_project_config(old_cwd)
+        pol = resolve_archive_policy(old_cfg)
+        if pol["auto_archive_on_resume"] and pol["auto_archive"] != "off":
+            safe_archive_task(old_tdir, old_meta, wait_idle_seconds=0.0)
+    return rc
 
 
 def cmd_complete(args: argparse.Namespace) -> int:
@@ -1072,9 +1253,24 @@ def cmd_complete(args: argparse.Namespace) -> int:
     if extra_report:
         report_lines.extend(["", "### Details", extra_report])
 
+    archive_policy = resolve_archive_policy(cfg, cli_auto_archive=meta.get("auto_archive") or None)
+    if args.no_archive:
+        want_archive = False
+    elif args.archive:
+        want_archive = True
+    else:
+        want_archive = should_auto_archive(archive_policy["auto_archive"], args.status)
+    keep_last = int(meta.get("auto_archive_keep_last", archive_policy["auto_archive_keep_last"]) or 0)
+
+    done_payload["archive_pending"] = want_archive
+    done_payload["archived"] = False
+
     report_text = "\n".join(report_lines) + "\n"
     atomic_write_text(tdir / "report.md", report_text)
     atomic_write_json(tdir / "DONE.json", done_payload)
+
+    meta["archive_pending"] = want_archive
+    atomic_write_json(tdir / "meta.json", meta)
 
     pkey = meta.get("project_key")
     if pkey and (args.decisions or args.status == "ok"):
@@ -1084,14 +1280,23 @@ def cmd_complete(args: argparse.Namespace) -> int:
             + (args.decisions.strip() if args.decisions else args.summary.strip()[:200]),
         )
 
-    if args.archive:
-        try:
-            conversation_rpc(
-                "UpdateConversation",
-                {"conversationId": cid, "annotations": {"archived": True}},
-            )
-        except Exception:  # noqa: BLE001
-            pass
+    archived_now = False
+    archive_deferred = False
+    if want_archive and meta.get("execution_target", "local") == "local":
+        if keep_last > 0 and pkey:
+            apply_keep_last_archive(pkey, keep_last, wait_idle_seconds=0.0)
+            archive_deferred = True
+        else:
+            current_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+            # NEVER archive synchronously while running inside the child conversation itself
+            # (Antigravity sets RUN_STATE_CANCELLING on active turns).
+            if current_cid == cid or snap.get("any_running"):
+                _spawn_detached_idle_archiver(args.task_id, max_wait=30.0)
+                archive_deferred = True
+            else:
+                ares = safe_archive_task(tdir, meta, wait_idle_seconds=0.0)
+                archived_now = bool(ares.get("archived"))
+                archive_deferred = not archived_now
 
     print(
         json.dumps(
@@ -1100,6 +1305,8 @@ def cmd_complete(args: argparse.Namespace) -> int:
                 "schema_version": SCHEMA_VERSION,
                 "task_id": args.task_id,
                 "status": args.status,
+                "archived": archived_now,
+                "archive_deferred": archive_deferred,
                 "attestation": attestation,
             },
             ensure_ascii=False,
@@ -1141,11 +1348,48 @@ def cmd_wait(args: argparse.Namespace) -> int:
     while True:
         done_path = tdir / "DONE.json"
         if done_path.exists():
+            meta = read_json(tdir / "meta.json") or meta
+            done_obj = read_json(done_path) or {}
+            archived_note = ""
+            if not args.no_archive:
+                workspace_root = Path(meta.get("cwd") or os.getcwd()).resolve()
+                cfg, _ = load_project_config(workspace_root)
+                pol = resolve_archive_policy(cfg, cli_auto_archive=meta.get("auto_archive") or None)
+                keep_last = int(meta.get("auto_archive_keep_last", pol["auto_archive_keep_last"]) or 0)
+                want = bool(
+                    done_obj.get("archive_pending")
+                    or meta.get("archive_pending")
+                    or should_auto_archive(pol["auto_archive"], str(done_obj.get("status") or "ok"))
+                )
+                if want:
+                    if keep_last > 0 and meta.get("project_key"):
+                        archived_old = apply_keep_last_archive(
+                            meta["project_key"], keep_last, wait_idle_seconds=0.0
+                        )
+                        if archived_old:
+                            archived_note = (
+                                f"\n> [Swarmer Sidebar] Auto-archived {len(archived_old)} older "
+                                f"session(s) (keeping newest {keep_last} visible)."
+                            )
+                    elif not meta.get("archived_at"):
+                        ares = safe_archive_task(
+                            tdir,
+                            meta,
+                            wait_idle_seconds=float(args.archive_wait),
+                            poll=0.5,
+                        )
+                        if ares.get("archived"):
+                            archived_note = (
+                                "\n> [Swarmer Sidebar] Session auto-archived after finishing "
+                                "(still openable anytime via the session link above)."
+                            )
             report_path = tdir / "report.md"
             if report_path.exists():
                 print(report_path.read_text(encoding="utf-8").strip())
             else:
                 print(done_path.read_text(encoding="utf-8").strip())
+            if archived_note:
+                print(archived_note)
             _print_coordinator_health_hint()
             return 0
 
@@ -1348,6 +1592,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     repo_root = Path(args.cwd or os.getcwd()).resolve()
     cfg, _ = load_project_config(repo_root)
     pkey = project_key(args.project_id, str(repo_root))
+    archive_policy = resolve_archive_policy(cfg)
+    try:
+        sweep_pending_archives(pkey, cfg)
+    except Exception:  # noqa: BLE001
+        pass
     items: list[dict[str, Any]] = []
     for tdir in sorted(tasks_dir().iterdir(), reverse=True):
         if not tdir.is_dir():
@@ -1402,6 +1651,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 ),
                 "worktree_branch": meta.get("worktree_branch") or None,
                 "worktree_cleaned": bool(meta.get("worktree_cleaned_at")),
+                "archived": bool(meta.get("archived_at")),
                 "created_at": meta.get("created_at"),
             }
         )
@@ -1417,6 +1667,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         "coordinator_context_tokens": my_ctx,
         "coordinator_compactions": my_tr.get("compaction_count", 0),
         "coordinator_context_warning": my_ctx >= CONTEXT_WARN_TOKENS,
+        "auto_archive_policy": archive_policy,
         "invariants_file": str(invariants_path(pkey)),
         "invariants_count": len(invs),
         "memory_file": str(memory_path(pkey)),
@@ -1558,41 +1809,230 @@ def cmd_cooldown(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_config(args: argparse.Namespace) -> int:
+    repo_root = Path(args.cwd or os.getcwd()).resolve()
+    cfg, cfg_dir = load_project_config(repo_root)
+    if args.cfg_action == "show":
+        pol = resolve_archive_policy(cfg)
+        print(
+            json.dumps(
+                {
+                    "user_config_file": str(user_config_path()),
+                    "project_config_file": str(cfg_dir / ".swarmer.json") if cfg_dir else None,
+                    "effective": {
+                        "auto_archive": pol["auto_archive"],
+                        "auto_archive_on_resume": pol["auto_archive_on_resume"],
+                        "auto_archive_keep_last": pol["auto_archive_keep_last"],
+                    },
+                    "sources": pol["sources"],
+                    "defaults": DEFAULT_USER_CONFIG,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    if args.cfg_action == "reset":
+        p = user_config_path()
+        p.unlink(missing_ok=True)
+        print(json.dumps({"reset": True, "user_config_file": str(p)}))
+        return 0
+    if args.cfg_action == "set":
+        key = (args.key or "").strip()
+        raw_val = (args.value or "").strip()
+        ucfg = load_user_config()
+        if key == "auto_archive":
+            val_low = raw_val.lower()
+            if val_low not in VALID_AUTO_ARCHIVE_MODES:
+                print(
+                    f"Error: auto_archive must be one of {', '.join(VALID_AUTO_ARCHIVE_MODES)}.",
+                    file=sys.stderr,
+                )
+                return 2
+            ucfg["auto_archive"] = val_low
+        elif key == "auto_archive_on_resume":
+            low = raw_val.lower()
+            if low in {"true", "1", "yes", "on"}:
+                ucfg["auto_archive_on_resume"] = True
+            elif low in {"false", "0", "no", "off"}:
+                ucfg["auto_archive_on_resume"] = False
+            else:
+                print("Error: auto_archive_on_resume must be true or false.", file=sys.stderr)
+                return 2
+        elif key == "auto_archive_keep_last":
+            if not raw_val.isdigit():
+                print("Error: auto_archive_keep_last must be a non-negative integer.", file=sys.stderr)
+                return 2
+            ucfg["auto_archive_keep_last"] = int(raw_val)
+        else:
+            print(
+                "Error: unknown config key. Supported keys: auto_archive, auto_archive_on_resume, auto_archive_keep_last.",
+                file=sys.stderr,
+            )
+            return 2
+        saved = save_user_config(ucfg)
+        print(json.dumps({"updated": str(saved), "key": key, "value": ucfg[key]}, ensure_ascii=False))
+        return 0
+    return 2
+
+
+def cmd_archive_when_idle(args: argparse.Namespace) -> int:
+    tdir = tasks_dir() / args.task_id
+    meta = read_json(tdir / "meta.json")
+    if not meta:
+        return 0
+    safe_archive_task(tdir, meta, wait_idle_seconds=float(args.max_wait), poll=0.5)
+    return 0
+
+
+def _parse_iso_ts(raw: str | None) -> float:
+    if not raw:
+        return 0.0
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
 def cmd_archive(args: argparse.Namespace) -> int:
     archived: list[str] = []
-    targets: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    my_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    now = time.time()
+    min_age_s = max(0.0, float(args.older_than) * 3600.0) if args.older_than is not None else 0.0
+    keep_last = max(0, int(args.keep_last or 0))
+
+    # Candidate tuples: (sort_ts, cid, task_id_or_empty, tdir_or_none, meta_or_none, title)
+    candidates: list[tuple[float, str, str, Path | None, dict[str, Any] | None, str]] = []
+    seen_cids: set[str] = set()
+
     if args.task_id:
-        meta = read_json(tasks_dir() / args.task_id / "meta.json")
+        tdir = tasks_dir() / args.task_id
+        meta = read_json(tdir / "meta.json")
         if not meta:
             print(f"Error: unknown task_id `{args.task_id}`", file=sys.stderr)
             return 2
-        targets.append(meta)
-    elif args.done:
+        cid = str(meta.get("conversation_id") or "")
+        candidates.append((float(meta.get("created_ts") or 0.0), cid, meta["task_id"], tdir, meta, meta.get("title", "")))
+        seen_cids.add(cid)
+    elif args.done or args.stopped or args.all:
+        want_done = bool(args.done or args.all)
+        want_stopped = bool(args.stopped or args.all)
         pkey = project_key(args.project_id, args.cwd)
         for tdir in sorted(tasks_dir().iterdir()):
-            if not tdir.is_dir() or not (tdir / "DONE.json").exists():
+            if not tdir.is_dir():
+                continue
+            has_done = (tdir / "DONE.json").exists()
+            has_stopped = (tdir / "STOPPED.json").exists()
+            if not ((want_done and has_done) or (want_stopped and has_stopped)):
                 continue
             meta = read_json(tdir / "meta.json")
-            if meta and (args.all_projects or meta.get("project_key") == pkey):
-                targets.append(meta)
+            if not meta or meta.get("execution_target", "local") != "local":
+                continue
+            if not args.all_projects and meta.get("project_key") != pkey:
+                continue
+            if meta.get("archived_at") and not args.force:
+                continue
+            cid = str(meta.get("conversation_id") or "")
+            if not cid or cid in seen_cids:
+                continue
+            seen_cids.add(cid)
+            candidates.append(
+                (float(meta.get("created_ts") or 0.0), cid, meta["task_id"], tdir, meta, meta.get("title", ""))
+            )
+
+        # In --all mode, also discover untracked idle `swarmer`-tagged sidebar chats
+        if args.all:
+            proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+            list_req: dict[str, Any] = {
+                "pageSize": 100,
+                "includeArchived": False,
+                "tags": ["swarmer"],
+            }
+            if proj_id and not args.all_projects:
+                list_req["projectId"] = proj_id
+            try:
+                resp = conversation_rpc("ListConversations", list_req)
+                for conv in resp.get("conversations") or []:
+                    cid = str(conv.get("id") or "")
+                    if not cid or cid in seen_cids or cid == my_cid:
+                        continue
+                    st = conv.get("state") or {}
+                    if st.get("runState") == "RUN_STATE_RUNNING":
+                        continue
+                    seen_cids.add(cid)
+                    ts = _parse_iso_ts(st.get("updateTime") or (conv.get("metadata") or {}).get("createTime"))
+                    title = (conv.get("annotations") or {}).get("title") or st.get("summary") or cid
+                    candidates.append((ts, cid, "", None, None, title))
+            except Exception:  # noqa: BLE001
+                pass
     else:
-        print("Error: pass <task_id> or --done.", file=sys.stderr)
+        print("Error: pass <task_id>, --done, --stopped, or --all.", file=sys.stderr)
         return 2
 
-    for meta in targets:
-        if meta.get("execution_target", "local") != "local":
-            continue
-        cid = meta["conversation_id"]
-        try:
-            conversation_rpc(
-                "UpdateConversation",
-                {"conversationId": cid, "annotations": {"archived": True}},
-            )
-            archived.append(meta["task_id"])
-        except Exception as exc:  # noqa: BLE001
-            print(f"Warning: could not archive {meta['task_id']}: {exc}", file=sys.stderr)
+    # Sort newest first so --keep-last preserves the most recent conversations
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    if keep_last > 0 and not args.task_id:
+        candidates = candidates[keep_last:]
 
-    print(json.dumps({"archived_count": len(archived), "task_ids": archived}, indent=2))
+    would_archive: list[dict[str, Any]] = []
+    for sort_ts, cid, tid, tdir, meta, title in candidates:
+        if min_age_s > 0 and sort_ts > 0 and (now - sort_ts) < min_age_s:
+            skipped.append({"task_id": tid or cid, "reason": "newer_than_threshold"})
+            continue
+        if cid == my_cid:
+            skipped.append({"task_id": tid or cid, "reason": "caller_self"})
+            continue
+        if args.dry_run:
+            would_archive.append({"task_id": tid or None, "conversation_id": cid, "title": title})
+            continue
+        if tdir is not None and meta is not None:
+            res = safe_archive_task(tdir, meta, wait_idle_seconds=0.0, force=bool(args.force))
+            if res.get("archived"):
+                archived.append(tid)
+            else:
+                skipped.append({"task_id": tid, "reason": res.get("reason", "failed")})
+        else:
+            snap = live_conversation_snapshot(cid)
+            if snap.get("any_running") and not args.force:
+                skipped.append({"conversation_id": cid, "reason": "still_running"})
+                continue
+            try:
+                conversation_rpc(
+                    "UpdateConversation",
+                    {"conversationId": cid, "annotations": {"archived": True}},
+                )
+                archived.append(cid)
+            except Exception as exc:  # noqa: BLE001
+                skipped.append({"conversation_id": cid, "reason": str(exc)})
+
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "would_archive_count": len(would_archive),
+                    "would_archive": would_archive,
+                    "skipped": skipped,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    print(
+        json.dumps(
+            {
+                "archived_count": len(archived),
+                "task_ids": archived,
+                "skipped_count": len(skipped),
+                "skipped": skipped,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
     return 0
 
 
@@ -1642,6 +2082,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Remote target name from .swarmer.json to execute the session on via `agy -p --server` over SSH.",
     )
     sp.add_argument(
+        "--auto-archive",
+        choices=list(VALID_AUTO_ARCHIVE_MODES),
+        help="Override auto-archive policy for this task: ok (default), all, or off.",
+    )
+    sp.add_argument(
+        "--keep-open",
+        action="store_true",
+        help="Shortcut for --auto-archive off (keep session visible in sidebar after completion).",
+    )
+    sp.add_argument(
         "--strict-sync",
         action="store_true",
         help="Fail spawn if any remote target `sync_files` have drifted.",
@@ -1665,6 +2115,9 @@ def build_parser() -> argparse.ArgumentParser:
     rs.add_argument("--cross-verify", action="store_true")
     rs.add_argument("--compute-target", help="Override compute target.")
     rs.add_argument("--target", help="Override execution target.")
+    rs.add_argument("--auto-archive", choices=list(VALID_AUTO_ARCHIVE_MODES), help="Override auto-archive for resumed task.")
+    rs.add_argument("--keep-open", action="store_true", help="Keep resumed session visible in sidebar.")
+    rs.add_argument("--keep-old", action="store_true", help="Do not auto-archive the superseded previous session.")
     rs.add_argument("--skip-preflight", action="store_true")
     rs.add_argument("--force", action="store_true")
     rs.set_defaults(func=cmd_resume)
@@ -1679,6 +2132,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Seconds all agents must remain IDLE with no DONE marker before flagging needs_attention.",
     )
+    wt.add_argument(
+        "--archive-wait",
+        type=float,
+        default=15.0,
+        help="Max seconds to wait for child to hit RUN_STATE_IDLE before auto-archiving (default: 15).",
+    )
+    wt.add_argument("--no-archive", action="store_true", help="Skip auto-archiving when wait finishes.")
     wt.set_defaults(func=cmd_wait)
 
     cp = sub.add_parser("complete", help="Record verifiable structured completion report from a child session.")
@@ -1690,7 +2150,8 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--decisions", default="", help="Key architectural decisions to save in project memory.")
     cp.add_argument("--open-questions", default="", help="Remaining blockers or questions for user.")
     cp.add_argument("--report-file", help="Optional path to extra markdown report details.")
-    cp.add_argument("--archive", action="store_true", help="Archive child session upon completion.")
+    cp.add_argument("--archive", action="store_true", help="Schedule safe post-idle archiving upon completion.")
+    cp.add_argument("--no-archive", action="store_true", help="Skip auto-archiving for this completion.")
     cp.add_argument("--require-clean", action="store_true", help="Enforce clean git tree even outside a worktree.")
     cp.add_argument("--allow-dirty", action="store_true", help="Bypass dirty-tree / ro-mutation guards.")
     cp.add_argument("--allow-unverified", action="store_true", help="Bypass cross-verify worker model attestation.")
@@ -1737,13 +2198,31 @@ def build_parser() -> argparse.ArgumentParser:
     cd_p.add_argument("--model", help="Specific model to clear (default: all).")
     cd_p.set_defaults(func=cmd_cooldown)
 
-    ar = sub.add_parser("archive", help="Archive completed Swarmer conversations to tidy the sidebar.")
+    ar = sub.add_parser("archive", help="Safely archive completed/stopped Swarmer conversations to tidy the sidebar.")
     ar.add_argument("task_id", nargs="?")
-    ar.add_argument("--done", action="store_true", help="Archive all completed tasks for this project.")
+    ar.add_argument("--done", action="store_true", help="Archive completed tasks for this project.")
+    ar.add_argument("--stopped", action="store_true", help="Archive stopped/failed tasks for this project.")
+    ar.add_argument("--all", action="store_true", help="Archive all idle done/stopped & swarmer-tagged sidebar sessions.")
+    ar.add_argument("--keep-last", type=int, default=0, help="Keep the N newest matching sessions unarchived.")
+    ar.add_argument("--older-than", type=float, default=None, help="Only archive sessions older than N hours.")
+    ar.add_argument("--dry-run", action="store_true", help="Preview sessions that would be archived.")
+    ar.add_argument("--force", action="store_true", help="Bypass already-archived/running guards.")
     ar.add_argument("--all-projects", action="store_true")
     ar.add_argument("--project-id")
     ar.add_argument("--cwd")
     ar.set_defaults(func=cmd_archive)
+
+    cf = sub.add_parser("config", help="View or configure global Swarmer settings (e.g. auto_archive).")
+    cf.add_argument("cfg_action", choices=["show", "set", "reset"], nargs="?", default="show")
+    cf.add_argument("key", nargs="?", default="")
+    cf.add_argument("value", nargs="?", default="")
+    cf.add_argument("--cwd")
+    cf.set_defaults(func=cmd_config)
+
+    awi = sub.add_parser("_archive-when-idle", help=argparse.SUPPRESS)
+    awi.add_argument("task_id")
+    awi.add_argument("--max-wait", type=float, default=30.0)
+    awi.set_defaults(func=cmd_archive_when_idle)
 
     md = sub.add_parser("models", help="List supported model aliases and defaults.")
     md.set_defaults(func=cmd_models)

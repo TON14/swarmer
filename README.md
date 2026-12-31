@@ -1,4 +1,4 @@
-# Swarmer — Mega-Coordinator Plugin for Google Antigravity (`v1.1`)
+# Swarmer — Mega-Coordinator Plugin for Google Antigravity (`v1.2`)
 
 **Swarmer** позволяет общаться с Antigravity в **одной удобной сессии (Мега-координаторе)**, не жертвуя качеством ответов из-за переполнения контекста.
 
@@ -18,9 +18,13 @@
 
 ---
 
-## Возможности `v1.1` (по результатам полевого аудита реальных проектов)
+## Возможности `v1.2` (по результатам полевого аудита и реального использования)
 
-1. **Проектный `.swarmer.json`, nested git repo, lifecycle worktree и pre-flight ресурсов**:
+1. **Безопасное авто-архивирование сайдбара (включено по умолчанию: `auto_archive: "ok"`)**:
+   - После успешного `complete --status ok` Swarmer ждёт, пока дочерняя сессия спокойно закончит свой финальный ответ и перейдёт в `RUN_STATE_IDLE` (чтобы не прерывать активный ход), и автоматически отправляет её в архив. В левой панели нет свалки из десятков чатов, а кликабельная ссылка `conversation://<id>` в отчёте Мега-координатора продолжает открывать полную Swarm-сессию в любой момент.
+   - Упавшие/заблокированные сессии остаются видны в сайдбаре (и автоматически архивируются при `swarmer.py resume`, чтобы не плодить дубли).
+   - Гибкая настройка глобально (`swarmer.py config set auto_archive ok|all|off`, `config set auto_archive_keep_last 3`), в `.swarmer.json`, через `SWARMER_AUTO_ARCHIVE` или на конкретный запуск (`--keep-open` / `--auto-archive`), плюс массовая уборка старых сессий (`swarmer.py archive --all --keep-last 3 --older-than 1 --dry-run`).
+2. **Проектный `.swarmer.json`, nested git repo, lifecycle worktree и pre-flight ресурсов**:
    - Поддержка вложенных репозиториев (`git_repo`), кастомных хуков `worktree_create_cmd` / `worktree_cleanup_cmd`, безопасной уборки `swarmer.py cleanup --done` (отказывается удалять грязные или несмёрженные ветки без `--force`) и pre-flight проверки диска, RAM и load average до старта (`exit 6`).
 2. **Верифицируемые SHA-bound контракты завершения (`schema_version: 1`)**:
    - Фиксация `base_sha` на старте и `head_sha` + реального `git diff` на `complete`; механическая блокировка (`exit 7`) при незакоммиченных изменениях в worktree, мутации файлов в `--access ro` сессии, пропущенном `--cross-verify` верификаторе (проверка по реальным транскриптам воркеров) и падении опционального `complete_gate_cmd`.
@@ -40,6 +44,9 @@
 ```json
 {
   "schema_version": 1,
+  "auto_archive": "ok",
+  "auto_archive_on_resume": true,
+  "auto_archive_keep_last": 0,
   "git_repo": "server",
   "worktree_create_cmd": "./scripts/wt-create.sh {task_id} {branch}",
   "worktree_cleanup_cmd": "./scripts/wt-remove.sh {worktree_path} {branch}",
@@ -92,7 +99,11 @@ python3 scripts/swarmer.py inspect <task_id>
 python3 scripts/swarmer.py memory pin "Never commit directly to upstream"
 python3 scripts/swarmer.py memory show
 python3 scripts/swarmer.py cooldown show
-python3 scripts/swarmer.py archive --done
+python3 scripts/swarmer.py config show
+python3 scripts/swarmer.py config set auto_archive ok         # ok | all | off
+python3 scripts/swarmer.py config set auto_archive_keep_last 3
+python3 scripts/swarmer.py archive --all --keep-last 3 --dry-run
+python3 scripts/swarmer.py archive --all --all-projects
 ```
 
 ---

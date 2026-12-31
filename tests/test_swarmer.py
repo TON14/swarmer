@@ -73,6 +73,7 @@ class TestSwarmerV11(unittest.TestCase):
             os.environ,
             {
                 "SWARMER_STATE_DIR": str(self.state_dir),
+                "SWARMER_NO_DETACH": "1",
                 "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
                 "ANTIGRAVITY_PROJECT_ID": "proj-test-1",
                 "ANTIGRAVITY_CONVERSATION_ID": "coord-main-1",
@@ -894,6 +895,212 @@ class TestSwarmerV11(unittest.TestCase):
         self.assertEqual(stopped["reason"], "stopped_without_complete")
         self.assertEqual(stopped["error_class"], "idle_no_report")
         self.assertIn("I fixed everything!", stopped["last_assistant_text"])
+
+    def test_auto_archive_policy_config_safe_post_idle_and_keep_last(self) -> None:
+        # 1. Default policy is `ok`
+        rc, out, _ = _run_cli(["config", "show", "--cwd", str(self.workspace)])
+        self.assertEqual(rc, 0)
+        cfg_data = json.loads(out)
+        self.assertEqual(cfg_data["effective"]["auto_archive"], "ok")
+        self.assertTrue(cfg_data["effective"]["auto_archive_on_resume"])
+        self.assertEqual(cfg_data["effective"]["auto_archive_keep_last"], 0)
+
+        # 2. Config set/reset + precedence (.swarmer.json overrides user config)
+        rc_s, _, _ = _run_cli(["config", "set", "auto_archive", "all"])
+        self.assertEqual(rc_s, 0)
+        rc_k, _, _ = _run_cli(["config", "set", "auto_archive_keep_last", "2"])
+        self.assertEqual(rc_k, 0)
+        _, out2, _ = _run_cli(["config", "show", "--cwd", str(self.workspace)])
+        self.assertEqual(json.loads(out2)["effective"]["auto_archive"], "all")
+        self.assertEqual(json.loads(out2)["effective"]["auto_archive_keep_last"], 2)
+
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps({"auto_archive": "ok", "auto_archive_keep_last": 0}), encoding="utf-8"
+        )
+        _, out3, _ = _run_cli(["config", "show", "--cwd", str(self.workspace)])
+        self.assertEqual(json.loads(out3)["effective"]["auto_archive"], "ok")
+        self.assertEqual(json.loads(out3)["sources"]["auto_archive"], "project_config")
+
+        # 3. Safe post-idle archive: calling complete from INSIDE the running child MUST NOT call UpdateConversation!
+        archived_calls: list[str] = []
+        child_state = {"runState": "RUN_STATE_RUNNING"}
+
+        def fake_rpc(method: str, body: dict) -> dict:
+            if method == "CreateConversation":
+                return {"conversation": {"id": "c-arch-1"}}
+            if method == "GetConversation":
+                return {"state": {"runState": child_state["runState"]}}
+            if method == "ListConversations":
+                return {"conversations": []}
+            if method == "UpdateConversation":
+                if (body.get("annotations") or {}).get("archived"):
+                    archived_calls.append(body["conversationId"])
+                return {}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc):
+            rc_sp, out_sp, _ = _run_cli(
+                ["spawn", "--title", "Auto archive me", "--mode", "single", "--cwd", str(self.workspace), "--brief", "do x"]
+            )
+            self.assertEqual(rc_sp, 0)
+            tid = json.loads(out_sp)["task_id"]
+
+            # Child calls complete while running -> must defer archive, NOT cancel active turn!
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "c-arch-1"}):
+                rc_cp, out_cp, _ = _run_cli(["complete", tid, "--status", "ok", "--summary", "done"])
+                self.assertEqual(rc_cp, 0)
+                cp_data = json.loads(out_cp)
+                self.assertFalse(cp_data["archived"])
+                self.assertTrue(cp_data["archive_deferred"])
+                self.assertEqual(archived_calls, [])
+
+            # Parent wait sees DONE.json; once child transitions to IDLE, wait archives cleanly!
+            child_state["runState"] = "RUN_STATE_IDLE"
+            rc_wt, out_wt, _ = _run_cli(["wait", tid, "--poll", "1", "--archive-wait", "2"])
+            self.assertEqual(rc_wt, 0)
+            self.assertEqual(archived_calls, ["c-arch-1"])
+            self.assertIn("auto-archived", out_wt)
+            self.assertTrue(swarmer.read_json(self.state_dir / "tasks" / tid / "DONE.json")["archived"])
+
+        # 4. --keep-open prevents auto-archive; blocked status under `ok` stays unarchived
+        archived_calls.clear()
+        seq = {"n": 10}
+
+        def fake_rpc_multi(method: str, body: dict) -> dict:
+            if method == "CreateConversation":
+                seq["n"] += 1
+                return {"conversation": {"id": f"c-m-{seq['n']}"}}
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_IDLE"}}
+            if method == "ListConversations":
+                return {"conversations": []}
+            if method == "UpdateConversation":
+                if (body.get("annotations") or {}).get("archived"):
+                    archived_calls.append(body["conversationId"])
+                return {}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc_multi):
+            _, o_keep, _ = _run_cli(
+                ["spawn", "--title", "Keep open", "--mode", "single", "--keep-open", "--cwd", str(self.workspace), "--brief", "x"]
+            )
+            t_keep = json.loads(o_keep)["task_id"]
+            _run_cli(["complete", t_keep, "--status", "ok", "--summary", "ok"])
+            _run_cli(["wait", t_keep, "--poll", "1"])
+            self.assertEqual(archived_calls, [])
+
+            _, o_blk, _ = _run_cli(
+                ["spawn", "--title", "Blocked task", "--mode", "single", "--cwd", str(self.workspace), "--brief", "x"]
+            )
+            t_blk = json.loads(o_blk)["task_id"]
+            _run_cli(["complete", t_blk, "--status", "blocked", "--summary", "stuck"])
+            _run_cli(["wait", t_blk, "--poll", "1"])
+            self.assertEqual(archived_calls, [])
+
+        # 5. keep_last = 2 keeps 2 newest completed tasks and archives older ones
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps({"auto_archive": "ok", "auto_archive_keep_last": 2}), encoding="utf-8"
+        )
+        archived_calls.clear()
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc_multi):
+            tids = []
+            for i in range(3):
+                _, oo, _ = _run_cli(
+                    ["spawn", "--title", f"KeepLast {i}", "--mode", "single", "--cwd", str(self.workspace), "--brief", "x"]
+                )
+                info = json.loads(oo)
+                # Ensure distinct ascending created_ts
+                mpath = self.state_dir / "tasks" / info["task_id"] / "meta.json"
+                m = swarmer.read_json(mpath)
+                m["created_ts"] = 5000.0 + i * 10
+                swarmer.atomic_write_json(mpath, m)
+                _run_cli(["complete", info["task_id"], "--status", "ok", "--summary", f"done {i}"])
+                tids.append(info)
+            # Oldest (KeepLast 0) archived, 2 newest (KeepLast 1 & 2) remain unarchived!
+            self.assertIn(tids[0]["conversation_id"], archived_calls)
+            self.assertNotIn(tids[1]["conversation_id"], archived_calls)
+            self.assertNotIn(tids[2]["conversation_id"], archived_calls)
+
+        rc_rst, _, _ = _run_cli(["config", "reset"])
+        self.assertEqual(rc_rst, 0)
+
+    def test_archive_all_stopped_keep_last_and_resume_cleanup(self) -> None:
+        archived_cids: list[str] = []
+
+        # Create 1 stopped task, 1 done task, and 1 untracked swarmer sidebar chat
+        for idx, (tid, cid, marker, ts) in enumerate(
+            [
+                ("t-old-stop", "c-stop-1", "STOPPED.json", 1790000000.0),
+                ("t-old-done", "c-done-1", "DONE.json", 1790001000.0),
+            ]
+        ):
+            td = self.state_dir / "tasks" / tid
+            td.mkdir(parents=True)
+            swarmer.atomic_write_json(
+                td / "meta.json",
+                {
+                    "task_id": tid,
+                    "title": f"Task {idx}",
+                    "conversation_id": cid,
+                    "execution_target": "local",
+                    "project_key": "proj-test-1",
+                    "cwd": str(self.workspace),
+                    "mode": "single",
+                    "access": "rw",
+                    "model": "gemini-helium-xhigh",
+                    "created_ts": ts,
+                },
+            )
+            swarmer.atomic_write_json(td / marker, {"status": "ok" if marker == "DONE.json" else "stopped"})
+
+        def fake_rpc(method: str, body: dict) -> dict:
+            if method == "CreateConversation":
+                return {"conversation": {"id": "c-resumed-new"}}
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_IDLE"}}
+            if method == "ListConversations":
+                if body.get("tags") == ["swarmer"]:
+                    return {
+                        "conversations": [
+                            {
+                                "id": "c-orphan-idle",
+                                "annotations": {"title": "[Swarmer] Orphan"},
+                                "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-01-01T00:00:00Z"},
+                            },
+                            {
+                                "id": "c-orphan-running",
+                                "annotations": {"title": "[Swarmer] Active"},
+                                "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-31T00:00:00Z"},
+                            },
+                        ]
+                    }
+                return {"conversations": []}
+            if method == "UpdateConversation":
+                if (body.get("annotations") or {}).get("archived"):
+                    archived_cids.append(body["conversationId"])
+                return {}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc):
+            # 1. Resume auto-archives superseded stopped session `c-stop-1`!
+            rc_res, _, _ = _run_cli(["resume", "t-old-stop"])
+            self.assertEqual(rc_res, 0)
+            self.assertIn("c-stop-1", archived_cids)
+
+            # 2. archive --all --dry-run finds done + idle orphan, skips running orphan
+            rc_dry, out_dry, _ = _run_cli(["archive", "--all", "--dry-run", "--cwd", str(self.workspace)])
+            self.assertEqual(rc_dry, 0)
+            dry = json.loads(out_dry)
+            dry_cids = {x["conversation_id"] for x in dry["would_archive"]}
+            self.assertIn("c-done-1", dry_cids)
+            self.assertIn("c-orphan-idle", dry_cids)
+            self.assertNotIn("c-orphan-running", dry_cids)
+
+            # 3. archive --all --keep-last 1 keeps newest (`c-done-1`) and archives older (`c-orphan-idle`)
+            archived_cids.clear()
+            rc_ar, out_ar, _ = _run_cli(["archive", "--all", "--keep-last", "1", "--cwd", str(self.workspace)])
+            self.assertEqual(rc_ar, 0)
+            self.assertEqual(archived_cids, ["c-orphan-idle"])
 
 
 if __name__ == "__main__":

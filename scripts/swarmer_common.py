@@ -18,6 +18,13 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 
+VALID_AUTO_ARCHIVE_MODES = ("ok", "all", "off")
+DEFAULT_USER_CONFIG: dict[str, Any] = {
+    "auto_archive": "ok",
+    "auto_archive_on_resume": True,
+    "auto_archive_keep_last": 0,
+}
+
 DEFAULT_MODEL = "gemini-helium-xhigh"
 DEFAULT_VERIFIER_MODEL = "gemini-helium-xhigh"
 CROSS_VERIFIER_MODEL = "gemini-4-neon-xhigh"
@@ -155,6 +162,104 @@ def memory_path(pkey: str) -> Path:
 
 def invariants_path(pkey: str) -> Path:
     return project_dir(pkey) / "invariants.md"
+
+
+def user_config_path() -> Path:
+    return state_root() / "config.json"
+
+
+def load_user_config() -> dict[str, Any]:
+    data = read_json(user_config_path())
+    return data if isinstance(data, dict) else {}
+
+
+def save_user_config(data: dict[str, Any]) -> Path:
+    p = user_config_path()
+    atomic_write_json(p, data)
+    return p
+
+
+def _parse_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"1", "true", "yes", "on"}:
+            return True
+        if low in {"0", "false", "no", "off"}:
+            return False
+    return default
+
+
+def resolve_archive_policy(
+    project_cfg: dict[str, Any] | None = None,
+    cli_auto_archive: str | None = None,
+) -> dict[str, Any]:
+    """Resolve effective auto-archive settings with clear precedence:
+    CLI flag > `.swarmer.json` > env `SWARMER_AUTO_ARCHIVE` > user `config.json` > defaults.
+    """
+    pcfg = project_cfg if isinstance(project_cfg, dict) else {}
+    ucfg = load_user_config()
+
+    mode = DEFAULT_USER_CONFIG["auto_archive"]
+    mode_src = "default"
+    if isinstance(ucfg.get("auto_archive"), str) and ucfg["auto_archive"].lower() in VALID_AUTO_ARCHIVE_MODES:
+        mode = ucfg["auto_archive"].lower()
+        mode_src = "user_config"
+    env_mode = os.environ.get("SWARMER_AUTO_ARCHIVE", "").strip().lower()
+    if env_mode in VALID_AUTO_ARCHIVE_MODES:
+        mode = env_mode
+        mode_src = "env"
+    if isinstance(pcfg.get("auto_archive"), str) and pcfg["auto_archive"].lower() in VALID_AUTO_ARCHIVE_MODES:
+        mode = pcfg["auto_archive"].lower()
+        mode_src = "project_config"
+    if cli_auto_archive and cli_auto_archive.lower() in VALID_AUTO_ARCHIVE_MODES:
+        mode = cli_auto_archive.lower()
+        mode_src = "cli"
+
+    on_resume = bool(DEFAULT_USER_CONFIG["auto_archive_on_resume"])
+    resume_src = "default"
+    if "auto_archive_on_resume" in ucfg:
+        on_resume = _parse_bool(ucfg["auto_archive_on_resume"], on_resume)
+        resume_src = "user_config"
+    if "auto_archive_on_resume" in pcfg:
+        on_resume = _parse_bool(pcfg["auto_archive_on_resume"], on_resume)
+        resume_src = "project_config"
+
+    keep_last = int(DEFAULT_USER_CONFIG["auto_archive_keep_last"])
+    keep_src = "default"
+    if "auto_archive_keep_last" in ucfg:
+        try:
+            keep_last = max(0, int(ucfg["auto_archive_keep_last"]))
+            keep_src = "user_config"
+        except (TypeError, ValueError):
+            pass
+    if "auto_archive_keep_last" in pcfg:
+        try:
+            keep_last = max(0, int(pcfg["auto_archive_keep_last"]))
+            keep_src = "project_config"
+        except (TypeError, ValueError):
+            pass
+
+    return {
+        "auto_archive": mode,
+        "auto_archive_on_resume": on_resume,
+        "auto_archive_keep_last": keep_last,
+        "sources": {
+            "auto_archive": mode_src,
+            "auto_archive_on_resume": resume_src,
+            "auto_archive_keep_last": keep_src,
+        },
+    }
+
+
+def should_auto_archive(policy_mode: str, status: str) -> bool:
+    m = (policy_mode or "off").strip().lower()
+    if m == "all":
+        return True
+    if m == "ok":
+        return status == "ok"
+    return False
 
 
 def atomic_write_text(path: Path, content: str) -> None:

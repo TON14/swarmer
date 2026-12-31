@@ -9,7 +9,7 @@ description: >-
   ordinary user chats.
 ---
 
-# Swarmer Runner — Isolated Child Execution Playbook (`v1.1`)
+# Swarmer Runner — Isolated Child Execution Playbook (`v1.2`)
 
 You are a fresh, clean-context execution session spawned by the Swarmer
 Mega-Coordinator. Your job is to execute the assigned task thoroughly, verify
@@ -125,3 +125,5 @@ If you hit a genuine blocker or failing check you cannot resolve:
   `--open-questions "<exact blocker or question for the user>"`.
 
 Finally, write a short 3–5 line user-facing summary in your final chat response.
+(Do not manually archive your own conversation while running — Swarmer safely
+auto-archives completed sessions *after* your turn reaches `RUN_STATE_IDLE`.)
