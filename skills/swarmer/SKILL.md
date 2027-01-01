@@ -95,17 +95,26 @@ python3 "<SWARMER_CLI>" spawn \
   --brief-file /tmp/brief.md
 ```
 
-Key flags (`v1.1`):
-- `--cross-verify`: pins `@verifier` to **Gemini Neon (XHigh)** and
-  **mechanically verifies** on `complete` that a worker actually ran on that
-  model.
+Key flags:
+- `--cross-verify` / `--no-cross-verify`: enables or disables pinning
+  `@verifier` to **Gemini Neon (XHigh)** (or the configured verifier model),
+  overriding `default_cross_verify`. When enabled, `complete` **mechanically
+  verifies** that a worker actually ran on that model.
+- `--verifier-model <alias-or-id>`: overrides `default_verifier_model` (`""` or
+  `"none"` clears it).
 - `--access ro`: read-only research/audit session (unlimited concurrency;
   mechanically fails `complete` if files or `HEAD` were mutated).
 - `--worktree`: creates an isolated git worktree + branch `swarmer/<task_id>`
   (honors `.swarmer.json` `git_repo` for nested repos and custom
   `worktree_create_cmd`).
-- `--fallback-model <alias-or-id>`: auto-switches if primary model is currently
-  in shared 429 quota cooldown.
+- `--fallback-model <alias-or-id>` / `--no-fallback`: overrides or disables the
+  configured `default_fallback_model` used to auto-switch when the primary model
+  is currently in shared 429 quota cooldown.
+- Model/verification defaults precedence:
+  **`CLI flag > .swarmer.json > user config > built-in default`**
+  (`default_model`, `default_fallback_model`, `default_verifier_model`,
+  `default_cross_verify`). Passing `""` or `"none"` explicitly clears
+  `default_fallback_model` or `default_verifier_model` over lower layers.
 - `--compute-target <name>`: probes a remote target from `.swarmer.json` for
   load/disk/RAM/drift pre-flight and injects its live snapshot into `pulse.md`
   for a local Swarm that offloads builds/tests remotely.
@@ -129,11 +138,21 @@ Key flags (`v1.1`):
 1. **Immediately launch the waiter in the background** using `run_command` with
    `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 600`:
    ```bash
-   python3 "<SWARMER_CLI>" wait <task_id>
+   python3 "<SWARMER_CLI>" wait <task_id>                   # single task (default --stall-timeout 600)
+   python3 "<SWARMER_CLI>" wait <id1> <id2>                 # wait-all consolidated summary table + reports
+   python3 "<SWARMER_CLI>" wait <id1> <id2> --any           # return on first completed task + sibling status
    ```
    - Monitors atomic `DONE.json` **plus** live coordinator and child worker
-     states (`ListConversations(parentConversationId)`). Works for both local
-     and remote `--target` tasks.
+     states (`ListConversations(parentConversationId)`). Works for local,
+     remote `--target`, and mixed task lists (polling remote tasks non-blockingly
+     each tick).
+   - **Stall watchdog (`--stall-timeout`, default `600`, `0` disables):**
+     tracks the latest activity across `created_ts`, coordinator/worker
+     `updateTime`, and transcript `mtime` (without clamping to wait start). If a
+     running local task makes no progress for `stall_timeout` seconds, `wait`
+     returns exit `4` with `stalled_or_permission_wait` and the clickable
+     `conversation://<id>` link — it does **NOT** cancel, kill, archive, or
+     write a permanent `STOPPED.json`.
 2. **Tell the user right away** (concisely):
    - What tier/mode/target was launched and why.
    - The clickable session link (`[[Swarmer] ...](conversation://<id>)`) so they
@@ -150,6 +169,11 @@ When `spawn` or `wait` finishes:
   SHA-bound attestation, git-verified changed files, compaction/token telemetry,
   and any `worktree_branch` ready to merge).
 - **`wait` exit `4` (Needs Attention):** Check `Error Class` in the output:
+  - `stalled_or_permission_wait` (`running_stalled_no_progress`): no progress
+    observed within `--stall-timeout`. Session is still intact (not cancelled,
+    not archived, no `STOPPED.json`). Give the user the clickable
+    `conversation://<id>` link to inspect/approve, or explicitly run
+    `swarmer.py cancel <task_id>` if it should be aborted.
   - `quota_429`: Swarmer recorded a shared model cooldown automatically. Offer
     to resume cleanly with `--fallback-model neon-xhigh` or wait for expiry.
   - `permission_wait`: Give the user the clickable session link so they can
@@ -160,6 +184,10 @@ When `spawn` or `wait` finishes:
     ```bash
     python3 "<SWARMER_CLI>" resume <task_id> --reuse-worktree --note "<fix/steering>"
     ```
+  - Note: in multi-task `wait` without `--any`, exit `0` means all tasks
+    completed cleanly, exit `4` means at least one task needs attention or
+    stalled (and no timeout), and exit `5` means `--timeout` hit while tasks
+    were still running.
 - **`spawn` exit `6` (Pre-flight failed):** Disk/RAM/load or remote target
   pre-flight blocked launch. Run `swarmer.py cleanup --done` / inspect targets
   before retrying (or pass `--force` if justified).
@@ -174,19 +202,46 @@ When `spawn` or `wait` finishes:
   `python3 "<SWARMER_CLI>" status` (add `--all-targets` to probe remote SSH targets)
 - **Probe remote targets & file drift:**
   `python3 "<SWARMER_CLI>" targets`
+- **Cancel a running/stuck task cleanly (preserves transcripts):**
+  `python3 "<SWARMER_CLI>" cancel <task_id> [--reason "..."] [--keep-open] [--force]`
+  - Local: archives running child workers and coordinator via
+    `UpdateConversation(archived=True)` (never calls `DeleteConversation`). With
+    `--keep-open`, waits for non-running state and unarchives the coordinator.
+  - Remote `--target`: sends `SIGTERM` to the remote process group over SSH
+    (never deletes remote files/transcripts) and writes local `STOPPED.json`
+    (`reason="user_cancelled"`, `error_class="cancelled"`).
+  - Refuses caller-self (`ANTIGRAVITY_CONVERSATION_ID`) and already-completed
+    tasks with `DONE.json` unless `--force`.
+- **Inspect and safely merge a worktree branch:**
+  `python3 "<SWARMER_CLI>" merge <task_id> [--ff-only] [--squash] [--no-cleanup] [--dry-run] [--force]`
+  - `--dry-run` reports `would_merge`, `commits_ahead`, `fast_forward_possible`,
+    `conflict_detected` (via `git merge-tree --write-tree`), and `diff_stat`
+    without touching the working tree or index.
+  - Fail-closed (`exit 7`) on dirty main repo, dirty worktree, missing/non-`ok`
+    `DONE.json`, or conflicts (auto-aborts via `git merge --abort` /
+    `git reset --merge` leaving the repo clean). Records `merged_at` /
+    `merged_commit` in `meta.json` and `DONE.json`, handles `already_merged`,
+    and auto-cleans up worktree/branch unless `--no-cleanup`.
 - **Safe worktree cleanup (refuses dirty/unmerged without `--force`):**
   `python3 "<SWARMER_CLI>" cleanup --done --dry-run` / `cleanup --done`
 - **Resume a failed/stopped/partial task cleanly:**
-  `python3 "<SWARMER_CLI>" resume <task_id> [--reuse-worktree] [--note "..."]`
+  `python3 "<SWARMER_CLI>" resume <task_id> [--reuse-worktree] [--fallback-model <id> | --no-fallback] [--note "..."]`
+- **Show built-in and effective model defaults (with sources):**
+  `python3 "<SWARMER_CLI>" models`
 - **Pinned invariants & rolling memory:**
   `python3 "<SWARMER_CLI>" memory show` / `memory pin "<rule>"` / `memory unpin "<idx-or-text>"` / `memory add "<note>"`
 - **Inspect one task:** `python3 "<SWARMER_CLI>" inspect <task_id>`
 - **Cooldown management:** `python3 "<SWARMER_CLI>" cooldown show` / `cooldown clear`
-- **Auto-archive settings (global defaults `auto_archive: ok`, `auto_archive_keep_last: 10`):**
+- **Config management (archive hygiene + model/verification defaults):**
   `python3 "<SWARMER_CLI>" config show` /
   `config set auto_archive ok|all|off` /
   `config set auto_archive_keep_last 10` /
-  `config set auto_archive_on_resume true|false`
+  `config set auto_archive_on_resume true|false` /
+  `config set default_model <alias-or-id>` /
+  `config set default_fallback_model <alias-or-id|none>` /
+  `config set default_verifier_model <alias-or-id|none>` /
+  `config set default_cross_verify true|false` /
+  `config reset`
 - **Tidy existing sidebar sessions:**
   `python3 "<SWARMER_CLI>" archive --all --all-projects --dry-run` /
   `archive --all --keep-last 10` / `archive --done` / `archive --stopped --older-than 2`

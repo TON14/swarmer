@@ -10,8 +10,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -503,12 +505,21 @@ class TestSwarmerV11(unittest.TestCase):
         self.assertEqual(stopped["error_class"], "quota_429")
         self.assertIsNotNone(swarmer_common.get_active_cooldown("gemini-helium-xhigh"))
 
-        # Normal spawn on gemini-helium-xhigh is now blocked with exit code 8!
+        # Normal spawn on gemini-helium-xhigh with --no-fallback is blocked with exit code 8!
         with mock.patch.object(
             swarmer, "conversation_rpc", return_value={"conversation": {"id": "c-429-2"}}
         ):
             rc_cd, _, err_cd = _run_cli(
-                ["spawn", "--title", "Blocked by 429", "--cwd", str(self.workspace), "--brief", "hi"]
+                [
+                    "spawn",
+                    "--title",
+                    "Blocked by 429",
+                    "--no-fallback",
+                    "--cwd",
+                    str(self.workspace),
+                    "--brief",
+                    "hi",
+                ]
             )
             self.assertEqual(rc_cd, 8)
             self.assertIn("model_in_cooldown", err_cd)
@@ -759,7 +770,7 @@ class TestSwarmerV11(unittest.TestCase):
                 "mode": "swarm",
                 "access": "rw",
                 "model": "gemini-helium-xhigh",
-                "created_ts": 1000.0,
+                "created_ts": time.time(),
             },
         )
         calls = {"n": 0}
@@ -1122,6 +1133,1327 @@ class TestSwarmerV11(unittest.TestCase):
             rc_ar, out_ar, _ = _run_cli(["archive", "--all", "--keep-last", "1", "--cwd", str(self.workspace)])
             self.assertEqual(rc_ar, 0)
             self.assertEqual(archived_cids, ["c-orphan-idle"])
+
+
+class TestSwarmerWave1(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state_dir = self.root / "state"
+        self.app_data = self.root / "appdata"
+        self.workspace = self.root / "ws"
+        self.workspace.mkdir(parents=True)
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "SWARMER_STATE_DIR": str(self.state_dir),
+                "SWARMER_NO_DETACH": "1",
+                "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
+                "ANTIGRAVITY_PROJECT_ID": "proj-wave1",
+                "ANTIGRAVITY_CONVERSATION_ID": "coord-main-w1",
+                "ANTIGRAVITY_LS_ADDRESS": "localhost:9999",
+                "ANTIGRAVITY_CSRF_TOKEN": "test-token",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+
+    def tearDown(self) -> None:
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def _iso_ago(self, seconds: float) -> str:
+        return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+
+    def _create_task(
+        self,
+        task_id: str,
+        conv_id: str,
+        *,
+        title: str | None = None,
+        mode: str = "single",
+        created_ts: float | None = None,
+        execution_target: str = "local",
+        extra_meta: dict | None = None,
+    ) -> Path:
+        tdir = self.state_dir / "tasks" / task_id
+        tdir.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "task_id": task_id,
+            "title": title or task_id,
+            "conversation_id": conv_id,
+            "execution_target": execution_target,
+            "project_key": "proj-wave1",
+            "cwd": str(self.workspace),
+            "mode": mode,
+            "access": "rw",
+            "model": "gemini-helium-xhigh",
+            "created_ts": time.time() if created_ts is None else created_ts,
+        }
+        if extra_meta:
+            meta.update(extra_meta)
+        swarmer.atomic_write_json(tdir / "meta.json", meta)
+        swarmer.atomic_write_json(
+            self.state_dir / "by_conv" / f"{conv_id}.json",
+            {"task_id": task_id, "task_dir": str(tdir)},
+        )
+        return tdir
+
+    def _spawn_worktree_task(self, title: str, conv_id: str) -> dict:
+        with mock.patch.object(
+            swarmer, "conversation_rpc", return_value={"conversation": {"id": conv_id}}
+        ):
+            rc, out, err = _run_cli(
+                [
+                    "spawn",
+                    "--title",
+                    title,
+                    "--mode",
+                    "single",
+                    "--worktree",
+                    "--cwd",
+                    str(self.workspace),
+                    "--brief",
+                    f"Implement {title}",
+                ]
+            )
+            self.assertEqual(rc, 0, msg=err)
+            return json.loads(out)
+
+    def _mark_done_ok(self, task_id: str, summary: str = "ok") -> None:
+        tdir = self.state_dir / "tasks" / task_id
+        swarmer.atomic_write_json(
+            tdir / "DONE.json",
+            {"schema_version": 1, "task_id": task_id, "status": "ok", "summary": summary},
+        )
+        swarmer.atomic_write_text(tdir / "report.md", f"{summary}\n")
+
+    def test_stall_watchdog_detection_fresh_activity_and_disable(self) -> None:
+        # 1. Stalled running local task detected immediately (not clamped to wait start)
+        stale_ts = time.time() - 3600.0
+        tdir = self._create_task(
+            "t-stalled",
+            "c-stalled-1",
+            title="Stalled task",
+            mode="swarm",
+            created_ts=stale_ts,
+        )
+        stale_tr = _write_transcript(
+            self.app_data,
+            "c-stalled-1",
+            [{"type": "PLANNER_RESPONSE", "content": "waiting..."}],
+        )
+        os.utime(stale_tr, (stale_ts, stale_ts))
+
+        rpc_methods: list[str] = []
+
+        def fake_rpc_stalled(method: str, body: dict) -> dict:
+            rpc_methods.append(method)
+            if method == "GetConversation":
+                return {
+                    "state": {
+                        "runState": "RUN_STATE_RUNNING",
+                        "updateTime": self._iso_ago(3600),
+                    }
+                }
+            if method == "ListConversations":
+                return {
+                    "conversations": [
+                        {
+                            "id": "w-stalled-1",
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "updateTime": self._iso_ago(3600),
+                            },
+                        }
+                    ]
+                }
+            raise AssertionError(f"Unexpected RPC during stall detection: {method}")
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc_stalled):
+            with mock.patch("time.sleep", return_value=None):
+                rc, out, _ = _run_cli(
+                    ["wait", "t-stalled", "--poll", "1", "--stall-timeout", "60"]
+                )
+        self.assertEqual(rc, 4)
+        self.assertIn("stalled_or_permission_wait", out)
+        self.assertIn("running_stalled_no_progress", out)
+        self.assertIn("conversation://c-stalled-1", out)
+        self.assertNotIn("UpdateConversation", rpc_methods)
+        self.assertNotIn("DeleteConversation", rpc_methods)
+        self.assertFalse((tdir / "STOPPED.json").exists())
+
+        # 2. Fresh worker updateTime prevents false stall until DONE.json lands
+        polls = {"n": 0}
+
+        def fake_rpc_fresh_worker(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {
+                    "state": {
+                        "runState": "RUN_STATE_RUNNING",
+                        "updateTime": self._iso_ago(3600),
+                    }
+                }
+            if method == "ListConversations":
+                polls["n"] += 1
+                if polls["n"] == 1:
+                    return {
+                        "conversations": [
+                            {
+                                "id": "w-fresh-1",
+                                "state": {
+                                    "runState": "RUN_STATE_RUNNING",
+                                    "updateTime": self._iso_ago(5),
+                                },
+                            }
+                        ]
+                    }
+                self._mark_done_ok("t-stalled", "RECOVERED_OK")
+                return {
+                    "conversations": [
+                        {
+                            "id": "w-fresh-1",
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "updateTime": self._iso_ago(1),
+                            },
+                        }
+                    ]
+                }
+            if method == "UpdateConversation":
+                return {}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc_fresh_worker):
+            with mock.patch("time.sleep", return_value=None):
+                rc_f, out_f, _ = _run_cli(
+                    [
+                        "wait",
+                        "t-stalled",
+                        "--poll",
+                        "1",
+                        "--stall-timeout",
+                        "60",
+                        "--no-archive",
+                    ]
+                )
+        self.assertEqual(rc_f, 0)
+        self.assertIn("RECOVERED_OK", out_f)
+        self.assertGreaterEqual(polls["n"], 2)
+
+        # 3. Fresh transcript mtime also prevents false stall
+        tdir_tr = self._create_task(
+            "t-fresh-tr", "c-fresh-tr", title="Fresh transcript", created_ts=stale_ts
+        )
+        _write_transcript(
+            self.app_data,
+            "c-fresh-tr",
+            [{"type": "PLANNER_RESPONSE", "content": "making progress"}],
+        )
+        tr_polls = {"n": 0}
+
+        def fake_rpc_fresh_tr(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                tr_polls["n"] += 1
+                if tr_polls["n"] >= 2:
+                    self._mark_done_ok("t-fresh-tr", "TR_FRESH_OK")
+                    return {
+                        "state": {
+                            "runState": "RUN_STATE_IDLE",
+                            "updateTime": self._iso_ago(3600),
+                        }
+                    }
+                return {
+                    "state": {
+                        "runState": "RUN_STATE_RUNNING",
+                        "updateTime": self._iso_ago(3600),
+                    }
+                }
+            if method == "ListConversations":
+                return {"conversations": []}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc_fresh_tr):
+            with mock.patch("time.sleep", return_value=None):
+                rc_tr, out_tr, _ = _run_cli(
+                    [
+                        "wait",
+                        "t-fresh-tr",
+                        "--poll",
+                        "1",
+                        "--stall-timeout",
+                        "60",
+                        "--no-archive",
+                    ]
+                )
+        self.assertEqual(rc_tr, 0)
+        self.assertIn("TR_FRESH_OK", out_tr)
+        self.assertFalse((tdir_tr / "STOPPED.json").exists())
+
+        # 4. --stall-timeout 0 disables watchdog even when completely stale
+        self._create_task(
+            "t-no-wd", "c-no-wd", title="Disabled watchdog", created_ts=stale_ts
+        )
+        dis_polls = {"n": 0}
+
+        def fake_rpc_disabled(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                dis_polls["n"] += 1
+                if dis_polls["n"] >= 3:
+                    self._mark_done_ok("t-no-wd", "DISABLED_WD_OK")
+                    return {"state": {"runState": "RUN_STATE_IDLE"}}
+                return {
+                    "state": {
+                        "runState": "RUN_STATE_RUNNING",
+                        "updateTime": self._iso_ago(7200),
+                    }
+                }
+            if method == "ListConversations":
+                return {"conversations": []}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc_disabled):
+            with mock.patch("time.sleep", return_value=None):
+                rc_d, out_d, _ = _run_cli(
+                    [
+                        "wait",
+                        "t-no-wd",
+                        "--poll",
+                        "1",
+                        "--stall-timeout",
+                        "0",
+                        "--no-archive",
+                    ]
+                )
+        self.assertEqual(rc_d, 0)
+        self.assertIn("DISABLED_WD_OK", out_d)
+        self.assertGreaterEqual(dis_polls["n"], 3)
+
+    def test_cancel_local_keep_open_guards_and_remote(self) -> None:
+        # 1. Local cancel with coordinator + running worker + idle worker
+        tdir = self._create_task("t-can-1", "c-can-1", title="Cancel me", mode="swarm")
+        calls: list[tuple[str, dict]] = []
+
+        def fake_rpc_cancel(method: str, body: dict) -> dict:
+            calls.append((method, body))
+            if method == "DeleteConversation":
+                raise AssertionError("DeleteConversation must NEVER be called!")
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_RUNNING"}}
+            if method == "ListConversations":
+                return {
+                    "conversations": [
+                        {"id": "w-run-1", "state": {"runState": "RUN_STATE_RUNNING"}},
+                        {"id": "w-idle-1", "state": {"runState": "RUN_STATE_IDLE"}},
+                    ]
+                }
+            if method == "UpdateConversation":
+                return {}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc_cancel):
+            rc, out, err = _run_cli(["cancel", "t-can-1", "--reason", "No longer needed"])
+        self.assertEqual(rc, 0, msg=err)
+        archived_true = [
+            b["conversationId"]
+            for m, b in calls
+            if m == "UpdateConversation" and (b.get("annotations") or {}).get("archived") is True
+        ]
+        self.assertIn("w-run-1", archived_true)
+        self.assertIn("c-can-1", archived_true)
+        self.assertNotIn("DeleteConversation", [m for m, _ in calls])
+        stopped = swarmer.read_json(tdir / "STOPPED.json")
+        self.assertEqual(stopped["reason"], "user_cancelled")
+        self.assertEqual(stopped["error_class"], "cancelled")
+        self.assertIn("No longer needed", stopped.get("error", ""))
+        meta = swarmer.read_json(tdir / "meta.json")
+        self.assertTrue(meta.get("cancelled_at"))
+        self.assertEqual(meta.get("cancel_reason"), "No longer needed")
+        self.assertTrue(meta.get("archived_at"))
+
+        # 2. --keep-open archives running coordinator to stop it, waits until non-running, then unarchives
+        tdir_ko = self._create_task("t-can-ko", "c-can-ko", title="Keep open cancel")
+        ko_calls: list[tuple[str, bool | None]] = []
+        get_count = {"n": 0}
+
+        def fake_rpc_ko(method: str, body: dict) -> dict:
+            if method == "DeleteConversation":
+                raise AssertionError("DeleteConversation must NEVER be called!")
+            if method == "GetConversation":
+                get_count["n"] += 1
+                state = "RUN_STATE_RUNNING" if get_count["n"] == 1 else "RUN_STATE_IDLE"
+                return {"state": {"runState": state}}
+            if method == "ListConversations":
+                return {"conversations": []}
+            if method == "UpdateConversation":
+                ko_calls.append(
+                    (body["conversationId"], (body.get("annotations") or {}).get("archived"))
+                )
+                return {}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc_ko):
+            with mock.patch("time.sleep", return_value=None):
+                rc_ko, out_ko, err_ko = _run_cli(["cancel", "t-can-ko", "--keep-open"])
+        self.assertEqual(rc_ko, 0, msg=err_ko)
+        self.assertEqual(ko_calls, [("c-can-ko", True), ("c-can-ko", False)])
+        self.assertTrue(json.loads(out_ko).get("coordinator_unarchived"))
+        meta_ko = swarmer.read_json(tdir_ko / "meta.json")
+        self.assertTrue(meta_ko.get("cancelled_at"))
+        self.assertFalse(meta_ko.get("archived_at"))
+
+        # 3. Caller-self protection refused unless --force
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "c-self"}):
+            self._create_task("t-self", "c-self", title="Self task")
+            rc_self, _, err_self = _run_cli(["cancel", "t-self"])
+            self.assertEqual(rc_self, 2)
+            self.assertTrue(err_self.strip())
+
+        # 4. Existing DONE.json refused unless --force
+        self._create_task("t-done", "c-done", title="Done task")
+        self._mark_done_ok("t-done", "Already complete")
+        rc_dn, _, _ = _run_cli(["cancel", "t-done"])
+        self.assertEqual(rc_dn, 7)
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc_cancel):
+            rc_dnf, _, _ = _run_cli(["cancel", "t-done", "--force", "--reason", "Override"])
+        self.assertEqual(rc_dnf, 0)
+
+        # 5. Missing task -> exit 2
+        rc_miss, _, _ = _run_cli(["cancel", "t-does-not-exist"])
+        self.assertEqual(rc_miss, 2)
+
+        # 6. Direct unit tests for cancel_remote_task
+        res_nossh = swarmer_remote.cancel_remote_task(
+            {"target": "cloud-1", "remote_pid": 1234}, {}
+        )
+        self.assertFalse(res_nossh["ok"])
+        self.assertEqual(res_nossh["error"], "missing ssh host")
+
+        with mock.patch.object(
+            swarmer_remote,
+            "_ssh_python",
+            return_value={
+                "ok": True,
+                "remote_pid": 4321,
+                "signalled": True,
+                "already_exited": False,
+                "error": "",
+            },
+        ) as ssh_mock:
+            res_sig = swarmer_remote.cancel_remote_task(
+                {
+                    "execution_target": "cloud-1",
+                    "remote_pid": 4321,
+                    "remote_task_dir": "/tmp/rt",
+                },
+                {"ssh": "build-host"},
+                reason="stop remote",
+            )
+            self.assertTrue(res_sig["ok"])
+            self.assertTrue(res_sig["signalled"])
+            self.assertFalse(res_sig["already_exited"])
+            self.assertEqual(res_sig["signal"], "SIGTERM")
+            self.assertEqual(res_sig["remote_pid"], 4321)
+            self.assertEqual(ssh_mock.call_args[0][0], "build-host")
+
+        with mock.patch.object(
+            swarmer_remote,
+            "_ssh_python",
+            return_value={
+                "ok": True,
+                "remote_pid": 4321,
+                "signalled": False,
+                "already_exited": True,
+                "error": "",
+            },
+        ):
+            res_exited = swarmer_remote.cancel_remote_task(
+                {"execution_target": "cloud-1", "remote_pid": 4321},
+                {"ssh": "build-host"},
+            )
+            self.assertTrue(res_exited["ok"])
+            self.assertTrue(res_exited["already_exited"])
+            self.assertFalse(res_exited["signalled"])
+
+        # 7. CLI cancel for remote task writes local STOPPED.json
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps({"targets": {"cloud-1": {"ssh": "build-host", "remote_cwd": "~/proj"}}}),
+            encoding="utf-8",
+        )
+        tdir_rm = self._create_task(
+            "t-rm-can",
+            "remote:cloud-1:t-rm-can",
+            title="Remote cancel",
+            execution_target="cloud-1",
+            extra_meta={"remote_pid": 7777, "remote_task_dir": "/tmp/rem-1"},
+        )
+        with mock.patch.object(
+            swarmer_remote,
+            "_ssh_python",
+            return_value={
+                "ok": True,
+                "remote_pid": 7777,
+                "signalled": True,
+                "already_exited": False,
+                "error": "",
+            },
+        ):
+            rc_rm, out_rm, err_rm = _run_cli(["cancel", "t-rm-can", "--reason", "Abort remote"])
+        self.assertEqual(rc_rm, 0, msg=err_rm)
+        stopped_rm = swarmer.read_json(tdir_rm / "STOPPED.json")
+        self.assertEqual(stopped_rm["reason"], "user_cancelled")
+        self.assertEqual(stopped_rm["error_class"], "cancelled")
+        self.assertTrue(swarmer.read_json(tdir_rm / "meta.json").get("cancelled_at"))
+
+    def test_merge_dry_run_ff_default_squash_conflicts_and_guards(self) -> None:
+        _init_git_repo(self.workspace)
+
+        # 1. Missing branch/repo metadata -> exit 2
+        self._create_task("t-no-wt", "c-no-wt", title="No worktree")
+        self._mark_done_ok("t-no-wt")
+        rc_nw, _, _ = _run_cli(["merge", "t-no-wt"])
+        self.assertEqual(rc_nw, 2)
+
+        # 2. Fast-forward dry-run, missing/non-ok DONE.json guard, dirty guards, and --ff-only merge
+        sp1 = self._spawn_worktree_task("FF feature", "c-m-1")
+        tid1 = sp1["task_id"]
+        wt1 = Path(sp1["worktree_path"])
+        br1 = sp1["worktree_branch"]
+        (wt1 / "ff.txt").write_text("fast forward\n", encoding="utf-8")
+        _git(wt1, "add", "ff.txt")
+        _git(wt1, "commit", "-m", "add ff.txt")
+
+        # Missing DONE.json -> exit 7
+        rc_nodone, _, _ = _run_cli(["merge", tid1])
+        self.assertEqual(rc_nodone, 7)
+
+        # Non-ok DONE.json -> exit 7
+        swarmer.atomic_write_json(
+            self.state_dir / "tasks" / tid1 / "DONE.json",
+            {"status": "blocked", "summary": "not ready"},
+        )
+        rc_badstatus, _, _ = _run_cli(["merge", tid1])
+        self.assertEqual(rc_badstatus, 7)
+
+        # Mark ok
+        self._mark_done_ok(tid1, "FF ready")
+
+        # --dry-run does NOT modify main repo
+        head_before = _git(self.workspace, "rev-parse", "HEAD")
+        rc_dry, out_dry, err_dry = _run_cli(["merge", tid1, "--dry-run"])
+        self.assertEqual(rc_dry, 0, msg=err_dry)
+        dry = json.loads(out_dry)
+        self.assertTrue(dry["would_merge"])
+        self.assertEqual(dry["commits_ahead"], 1)
+        self.assertTrue(dry["fast_forward_possible"])
+        self.assertFalse(dry["conflict_detected"])
+        self.assertIn("ff.txt", dry["diff_stat"])
+        self.assertEqual(_git(self.workspace, "rev-parse", "HEAD"), head_before)
+        self.assertFalse((self.workspace / "ff.txt").exists())
+
+        # Dirty worktree -> exit 7
+        (wt1 / "temp.txt").write_text("dirty\n", encoding="utf-8")
+        rc_dw, _, _ = _run_cli(["merge", tid1])
+        self.assertEqual(rc_dw, 7)
+        (wt1 / "temp.txt").unlink()
+
+        # Dirty main repo -> exit 7
+        (self.workspace / "dirty_main.txt").write_text("dirty\n", encoding="utf-8")
+        rc_dm, _, _ = _run_cli(["merge", tid1])
+        self.assertEqual(rc_dm, 7)
+        (self.workspace / "dirty_main.txt").unlink()
+
+        # Clean --ff-only merge + auto-cleanup + metadata recorded in meta.json and DONE.json
+        rc_ff, out_ff, err_ff = _run_cli(["merge", tid1, "--ff-only"])
+        self.assertEqual(rc_ff, 0, msg=err_ff)
+        res_ff = json.loads(out_ff)
+        self.assertTrue(res_ff["merged"])
+        self.assertEqual(res_ff["action"], "fast_forwarded")
+        self.assertTrue((self.workspace / "ff.txt").exists())
+        self.assertFalse(wt1.exists())
+        self.assertNotEqual(
+            subprocess.run(
+                ["git", "-C", str(self.workspace), "show-ref", "--verify", f"refs/heads/{br1}"],
+                capture_output=True,
+            ).returncode,
+            0,
+        )
+        m1 = swarmer.read_json(self.state_dir / "tasks" / tid1 / "meta.json")
+        d1 = swarmer.read_json(self.state_dir / "tasks" / tid1 / "DONE.json")
+        self.assertTrue(m1.get("merged_at"))
+        self.assertEqual(m1.get("merged_commit"), _git(self.workspace, "rev-parse", "HEAD"))
+        self.assertEqual(d1.get("merged_commit"), m1.get("merged_commit"))
+        self.assertEqual(d1.get("merged_at"), m1.get("merged_at"))
+
+        # 3. Default --no-edit merge (non-FF diverged main) + auto-cleanup
+        sp2 = self._spawn_worktree_task("No-edit feature", "c-m-2")
+        tid2 = sp2["task_id"]
+        wt2 = Path(sp2["worktree_path"])
+        (wt2 / "side.txt").write_text("side branch\n", encoding="utf-8")
+        _git(wt2, "add", "side.txt")
+        _git(wt2, "commit", "-m", "add side.txt")
+        self._mark_done_ok(tid2)
+
+        (self.workspace / "main_only.txt").write_text("main advance\n", encoding="utf-8")
+        _git(self.workspace, "add", "main_only.txt")
+        _git(self.workspace, "commit", "-m", "advance main")
+
+        rc_def, out_def, err_def = _run_cli(["merge", tid2])
+        self.assertEqual(rc_def, 0, msg=err_def)
+        res_def = json.loads(out_def)
+        self.assertTrue(res_def["merged"])
+        self.assertEqual(res_def["action"], "merged")
+        self.assertTrue((self.workspace / "side.txt").exists())
+        self.assertFalse(wt2.exists())
+
+        # 4. --squash merge + commit message + branch/worktree auto-cleanup
+        sp3 = self._spawn_worktree_task("Squash feature", "c-m-3")
+        tid3 = sp3["task_id"]
+        wt3 = Path(sp3["worktree_path"])
+        br3 = sp3["worktree_branch"]
+        (wt3 / "sq1.txt").write_text("one\n", encoding="utf-8")
+        _git(wt3, "add", "sq1.txt")
+        _git(wt3, "commit", "-m", "squash commit 1")
+        (wt3 / "sq2.txt").write_text("two\n", encoding="utf-8")
+        _git(wt3, "add", "sq2.txt")
+        _git(wt3, "commit", "-m", "squash commit 2")
+        self._mark_done_ok(tid3)
+
+        rc_sq, out_sq, err_sq = _run_cli(["merge", tid3, "--squash"])
+        self.assertEqual(rc_sq, 0, msg=err_sq)
+        res_sq = json.loads(out_sq)
+        self.assertTrue(res_sq["merged"])
+        self.assertEqual(res_sq["action"], "squashed")
+        self.assertIn(f"Swarmer: Squash feature ({tid3})", _git(self.workspace, "log", "-1", "--pretty=%s"))
+        self.assertFalse(wt3.exists())
+        self.assertNotEqual(
+            subprocess.run(
+                ["git", "-C", str(self.workspace), "show-ref", "--verify", f"refs/heads/{br3}"],
+                capture_output=True,
+            ).returncode,
+            0,
+        )
+
+        # 5. Conflict auto-abort for both default merge and --squash leaves main repo clean (exit 7)
+        sp4 = self._spawn_worktree_task("Conflict feature", "c-m-4")
+        tid4 = sp4["task_id"]
+        wt4 = Path(sp4["worktree_path"])
+        (wt4 / "README.md").write_text("branch edit\n", encoding="utf-8")
+        _git(wt4, "add", "README.md")
+        _git(wt4, "commit", "-m", "branch readme conflict")
+        self._mark_done_ok(tid4)
+
+        (self.workspace / "README.md").write_text("main edit\n", encoding="utf-8")
+        _git(self.workspace, "add", "README.md")
+        _git(self.workspace, "commit", "-m", "main readme conflict")
+
+        rc_cdry, out_cdry, _ = _run_cli(["merge", tid4, "--dry-run"])
+        self.assertEqual(rc_cdry, 0)
+        self.assertTrue(json.loads(out_cdry)["conflict_detected"])
+        self.assertFalse(json.loads(out_cdry)["would_merge"])
+
+        rc_cf, out_cf, _ = _run_cli(["merge", tid4])
+        self.assertEqual(rc_cf, 7)
+        self.assertEqual(_git(self.workspace, "status", "--porcelain"), "")
+        self.assertEqual((self.workspace / "README.md").read_text(encoding="utf-8"), "main edit\n")
+
+        rc_csq, _, _ = _run_cli(["merge", tid4, "--squash"])
+        self.assertEqual(rc_csq, 7)
+        self.assertEqual(_git(self.workspace, "status", "--porcelain"), "")
+        self.assertEqual((self.workspace / "README.md").read_text(encoding="utf-8"), "main edit\n")
+
+        # 6. already_merged (0 commits ahead, ancestor of HEAD) + cleanup (respects --no-cleanup)
+        sp5 = self._spawn_worktree_task("Already merged", "c-m-5")
+        tid5 = sp5["task_id"]
+        wt5 = Path(sp5["worktree_path"])
+        self._mark_done_ok(tid5)
+
+        rc_am_nc, out_am_nc, err_am_nc = _run_cli(["merge", tid5, "--no-cleanup"])
+        self.assertEqual(rc_am_nc, 0, msg=err_am_nc)
+        self.assertEqual(json.loads(out_am_nc)["action"], "already_merged")
+        self.assertTrue(wt5.exists())
+
+        rc_am, out_am, err_am = _run_cli(["merge", tid5])
+        self.assertEqual(rc_am, 0, msg=err_am)
+        self.assertEqual(json.loads(out_am)["action"], "already_merged")
+        self.assertFalse(wt5.exists())
+
+    def test_multi_task_wait_all_any_mixed_and_remote(self) -> None:
+        # Configure remote target for mixed local + remote wait-all
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps(
+                {
+                    "auto_archive": "ok",
+                    "auto_archive_keep_last": 0,
+                    "targets": {"cloud-1": {"ssh": "build-host", "remote_cwd": "~/proj"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        t_loc = self._create_task("t-mw-loc", "c-mw-loc", title="Local task", created_ts=time.time())
+        t_rem = self._create_task(
+            "t-mw-rem",
+            "remote:cloud-1:t-mw-rem",
+            title="Remote task",
+            execution_target="cloud-1",
+            created_ts=time.time(),
+            extra_meta={"remote_task_dir": "/tmp/rmw"},
+        )
+        polls = {"loc": 0, "rem": 0}
+        archived: list[str] = []
+
+        def fake_rpc_all(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                polls["loc"] += 1
+                if polls["loc"] >= 2:
+                    self._mark_done_ok("t-mw-loc", "LOCAL_DONE")
+                    return {"state": {"runState": "RUN_STATE_IDLE"}}
+                return {"state": {"runState": "RUN_STATE_RUNNING"}}
+            if method == "ListConversations":
+                return {"conversations": []}
+            if method == "UpdateConversation":
+                if (body.get("annotations") or {}).get("archived"):
+                    archived.append(body["conversationId"])
+                return {}
+            return {}
+
+        def fake_ssh_all(ssh_host: str, script: str, payload: dict, timeout: int = 15) -> dict:
+            polls["rem"] += 1
+            if polls["rem"] == 1:
+                return {"done": False, "running": True}
+            return {
+                "done": True,
+                "running": False,
+                "remote_done": {
+                    "returncode": 0,
+                    "status": "ok",
+                    "summary": "REMOTE_DONE",
+                    "elapsed_seconds": 3.5,
+                },
+            }
+
+        # 1. Mixed local + remote wait-all with fake advancing clock (no 3s busy-spin)
+        fake_now = {"t": time.time()}
+
+        def fake_time() -> float:
+            return fake_now["t"]
+
+        def fake_sleep(sec: float) -> None:
+            fake_now["t"] += max(float(sec), 3.0)
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc_all):
+            with mock.patch.object(swarmer_remote, "_ssh_python", side_effect=fake_ssh_all):
+                with mock.patch("time.time", side_effect=fake_time):
+                    with mock.patch("time.sleep", side_effect=fake_sleep):
+                        rc_all, out_all, err_all = _run_cli(
+                            [
+                                "wait",
+                                "t-mw-loc",
+                                "t-mw-rem",
+                                "--poll",
+                                "1",
+                                "--stall-timeout",
+                                "0",
+                            ]
+                        )
+        self.assertEqual(rc_all, 0, msg=err_all)
+        self.assertIn("t-mw-loc", out_all)
+        self.assertIn("t-mw-rem", out_all)
+        self.assertIn("LOCAL_DONE", out_all)
+        self.assertIn("REMOTE_DONE", out_all)
+        self.assertIn("|", out_all)
+        self.assertIn("c-mw-loc", archived)
+        self.assertTrue((t_loc / "DONE.json").exists())
+        self.assertTrue((t_rem / "DONE.json").exists())
+
+        # --any returns as soon as first task completes, printing sibling still running
+        self._create_task("t-any-1", "c-any-1", title="Fast task", created_ts=time.time())
+        self._create_task("t-any-2", "c-any-2", title="Slow task", created_ts=time.time())
+        self._mark_done_ok("t-any-1", "FIRST_DONE")
+
+        def fake_rpc_any(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                cid = body.get("conversationId")
+                if cid == "c-any-1":
+                    return {"state": {"runState": "RUN_STATE_IDLE"}}
+                return {"state": {"runState": "RUN_STATE_RUNNING"}}
+            if method == "ListConversations":
+                return {"conversations": []}
+            if method == "UpdateConversation":
+                return {}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc_any):
+            with mock.patch("time.sleep", return_value=None):
+                rc_any, out_any, err_any = _run_cli(
+                    [
+                        "wait",
+                        "t-any-1",
+                        "t-any-2",
+                        "--any",
+                        "--poll",
+                        "1",
+                        "--stall-timeout",
+                        "0",
+                        "--no-archive",
+                    ]
+                )
+        self.assertEqual(rc_any, 0, msg=err_any)
+        self.assertIn("FIRST_DONE", out_any)
+        self.assertIn("t-any-2", out_any)
+        self.assertIn("RUN_STATE_RUNNING", out_any)
+        self.assertNotIn("UNKNOWN", out_any)
+
+        # Multi-task --timeout -> exit 5 when tasks stay running
+        self._create_task("t-to-1", "c-to-1", title="Slow 1", created_ts=fake_now["t"])
+        self._create_task("t-to-2", "c-to-2", title="Slow 2", created_ts=fake_now["t"])
+
+        def fake_rpc_timeout(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_RUNNING"}}
+            if method == "ListConversations":
+                return {"conversations": []}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc_timeout):
+            with mock.patch("time.time", side_effect=fake_time):
+                with mock.patch("time.sleep", side_effect=fake_sleep):
+                    rc_to, out_to, _ = _run_cli(
+                        [
+                            "wait",
+                            "t-to-1",
+                            "t-to-2",
+                            "--poll",
+                            "1",
+                            "--timeout",
+                            "2",
+                            "--stall-timeout",
+                            "0",
+                            "--no-archive",
+                        ]
+                    )
+        self.assertEqual(rc_to, 5)
+        self.assertIn("t-to-1", out_to)
+        self.assertIn("t-to-2", out_to)
+
+        # Mixed done + stalled/needs_attention -> exit 4
+        stale_ts = time.time() - 3600.0
+        self._create_task("t-mix-ok", "c-mix-ok", title="Done sibling", created_ts=time.time())
+        self._mark_done_ok("t-mix-ok", "MIX_OK")
+        self._create_task("t-mix-st", "c-mix-st", title="Stalled sibling", created_ts=stale_ts)
+
+        def fake_rpc_mix(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                if body.get("conversationId") == "c-mix-ok":
+                    return {"state": {"runState": "RUN_STATE_IDLE"}}
+                return {
+                    "state": {
+                        "runState": "RUN_STATE_RUNNING",
+                        "updateTime": self._iso_ago(3600),
+                    }
+                }
+            if method == "ListConversations":
+                return {"conversations": []}
+            if method == "UpdateConversation":
+                return {}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc_mix):
+            with mock.patch("time.sleep", return_value=None):
+                rc_mix, out_mix, _ = _run_cli(
+                    [
+                        "wait",
+                        "t-mix-ok",
+                        "t-mix-st",
+                        "--poll",
+                        "1",
+                        "--stall-timeout",
+                        "60",
+                        "--no-archive",
+                    ]
+                )
+        self.assertEqual(rc_mix, 4)
+        self.assertIn("MIX_OK", out_mix)
+        self.assertIn("stalled_or_permission_wait", out_mix)
+
+        # Single-task wait backward compatibility preserved
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc_mix):
+            rc_single, out_single, _ = _run_cli(
+                ["wait", "t-mix-ok", "--poll", "1", "--no-archive"]
+            )
+        self.assertEqual(rc_single, 0)
+        self.assertIn("MIX_OK", out_single)
+
+    def test_configurable_model_defaults_precedence_fallback_and_cross_verify(self) -> None:
+        # 1. Built-in defaults via resolve_model_defaults
+        d0 = swarmer_common.resolve_model_defaults()
+        self.assertEqual(d0["model"], "gemini-helium-xhigh")
+        self.assertEqual(d0["fallback_model"], "gemini-4-neon-xhigh")
+        self.assertEqual(d0["raw_verifier_model"], "")
+        self.assertEqual(d0["verifier_model"], "gemini-helium-xhigh")
+        self.assertFalse(d0["cross_verify"])
+        self.assertEqual(d0["sources"]["model"], "default")
+
+        # 2. User config overrides built-in; project config overrides user config; CLI overrides all
+        rc, _, err = _run_cli(["config", "set", "default_model", "neon-xhigh"])
+        self.assertEqual(rc, 0, msg=err)
+        rc, _, err = _run_cli(["config", "set", "default_fallback_model", "carbon-high"])
+        self.assertEqual(rc, 0, msg=err)
+        rc, _, err = _run_cli(["config", "set", "default_verifier_model", "neon-xhigh"])
+        self.assertEqual(rc, 0, msg=err)
+        rc, _, err = _run_cli(["config", "set", "default_cross_verify", "true"])
+        self.assertEqual(rc, 0, msg=err)
+
+        # Invalid boolean rejected with exit 2
+        rc_bad, _, _ = _run_cli(["config", "set", "default_cross_verify", "maybe"])
+        self.assertEqual(rc_bad, 2)
+
+        d_user = swarmer_common.resolve_model_defaults()
+        self.assertEqual(d_user["model"], "gemini-4-neon-xhigh")
+        self.assertEqual(d_user["fallback_model"], "gemini-4-carbon-high")
+        self.assertEqual(d_user["verifier_model"], "gemini-4-neon-xhigh")
+        self.assertTrue(d_user["cross_verify"])
+        self.assertEqual(d_user["sources"]["model"], "user_config")
+
+        # Project config clears fallback via "none" and verifier via ""
+        proj_cfg = {
+            "default_model": "helium-xhigh",
+            "default_fallback_model": "none",
+            "default_verifier_model": "",
+            "default_cross_verify": False,
+        }
+        d_proj = swarmer_common.resolve_model_defaults(project_cfg=proj_cfg)
+        self.assertEqual(d_proj["model"], "gemini-helium-xhigh")
+        self.assertEqual(d_proj["fallback_model"], "")
+        self.assertEqual(d_proj["raw_verifier_model"], "")
+        self.assertEqual(d_proj["verifier_model"], "gemini-helium-xhigh")
+        self.assertFalse(d_proj["cross_verify"])
+        self.assertEqual(d_proj["sources"]["fallback_model"], "project_config")
+
+        # CLI overrides project config (including --no-fallback and cross_verify=True inheriting neon-xhigh)
+        d_cli = swarmer_common.resolve_model_defaults(
+            project_cfg=proj_cfg,
+            cli_model="carbon-high",
+            cli_fallback_model="neon-xhigh",
+            no_fallback=True,
+            cli_cross_verify=True,
+        )
+        self.assertEqual(d_cli["model"], "gemini-4-carbon-high")
+        self.assertEqual(d_cli["fallback_model"], "")
+        self.assertEqual(d_cli["sources"]["fallback_model"], "cli")
+        self.assertTrue(d_cli["cross_verify"])
+        self.assertEqual(d_cli["verifier_model"], "gemini-4-neon-xhigh")
+
+        # config show reflects effective + sources
+        (self.workspace / ".swarmer.json").write_text(json.dumps(proj_cfg), encoding="utf-8")
+        rc_sh, out_sh, _ = _run_cli(["config", "show", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_sh, 0)
+        sh_data = json.loads(out_sh)
+        self.assertEqual(sh_data["effective"]["default_model"], "gemini-helium-xhigh")
+        self.assertEqual(sh_data["effective"]["default_fallback_model"], "")
+        self.assertEqual(sh_data["effective"]["default_cross_verify"], False)
+
+        # models shows built-in and effective configured defaults
+        rc_md, out_md, _ = _run_cli(["models", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_md, 0)
+        self.assertIn("gemini-helium-xhigh", out_md)
+        self.assertIn("gemini-4-neon-xhigh", out_md)
+        self.assertIn("project_config", out_md)
+
+        # config set with "" and "none" clears user config fallback/verifier
+        rc_c1, _, _ = _run_cli(["config", "set", "default_fallback_model", "none"])
+        rc_c2, _, _ = _run_cli(["config", "set", "default_verifier_model", ""])
+        self.assertEqual(rc_c1, 0)
+        self.assertEqual(rc_c2, 0)
+        d_cleared = swarmer_common.resolve_model_defaults()
+        self.assertEqual(d_cleared["fallback_model"], "")
+        self.assertEqual(d_cleared["raw_verifier_model"], "")
+
+        # config reset restores built-in defaults
+        rc_rs, _, _ = _run_cli(["config", "reset"])
+        self.assertEqual(rc_rs, 0)
+        self.assertEqual(swarmer_common.resolve_model_defaults()["model"], "gemini-helium-xhigh")
+
+        # 3. Automatic 429 cooldown fallback uses default_fallback_model, and --no-fallback opts out
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps(
+                {
+                    "default_model": "helium-xhigh",
+                    "default_fallback_model": "neon-xhigh",
+                    "default_cross_verify": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        swarmer_common.record_model_cooldown("gemini-helium-xhigh", 300, "429 test")
+
+        with mock.patch.object(
+            swarmer, "conversation_rpc", return_value={"conversation": {"id": "c-fb-1"}}
+        ):
+            rc_fb, out_fb, err_fb = _run_cli(
+                [
+                    "spawn",
+                    "--title",
+                    "Auto fallback",
+                    "--mode",
+                    "swarm",
+                    "--cwd",
+                    str(self.workspace),
+                    "--brief",
+                    "fallback test",
+                ]
+            )
+            self.assertEqual(rc_fb, 0, msg=err_fb)
+            fb_info = json.loads(out_fb)
+            self.assertEqual(fb_info["model"], "gemini-4-neon-xhigh")
+            self.assertEqual(fb_info["fallback_from"], "gemini-helium-xhigh")
+            self.assertTrue(fb_info.get("cross_verify"))
+
+            # --no-fallback opts out -> blocked by cooldown (exit 8)
+            rc_nofb, _, err_nofb = _run_cli(
+                [
+                    "spawn",
+                    "--title",
+                    "No fallback",
+                    "--mode",
+                    "single",
+                    "--no-fallback",
+                    "--cwd",
+                    str(self.workspace),
+                    "--brief",
+                    "must fail",
+                ]
+            )
+            self.assertEqual(rc_nofb, 8)
+            self.assertIn("model_in_cooldown", err_nofb)
+
+            # --no-cross-verify overrides project default_cross_verify=True
+            swarmer_common.clear_model_cooldown()
+            rc_ncv, out_ncv, err_ncv = _run_cli(
+                [
+                    "spawn",
+                    "--title",
+                    "No cross verify",
+                    "--mode",
+                    "swarm",
+                    "--no-cross-verify",
+                    "--cwd",
+                    str(self.workspace),
+                    "--brief",
+                    "override cv",
+                ]
+            )
+            self.assertEqual(rc_ncv, 0, msg=err_ncv)
+            self.assertFalse(json.loads(out_ncv).get("cross_verify"))
+
+            # --cross-verify overrides project default_cross_verify=False
+            (self.workspace / ".swarmer.json").write_text(
+                json.dumps({"default_cross_verify": False}), encoding="utf-8"
+            )
+            rc_cv, out_cv, err_cv = _run_cli(
+                [
+                    "spawn",
+                    "--title",
+                    "Force cross verify",
+                    "--mode",
+                    "swarm",
+                    "--cross-verify",
+                    "--cwd",
+                    str(self.workspace),
+                    "--brief",
+                    "enable cv",
+                ]
+            )
+            self.assertEqual(rc_cv, 0, msg=err_cv)
+            self.assertTrue(json.loads(out_cv).get("cross_verify"))
+
+    def test_wave1_verifier_regressions(self) -> None:
+        # (a) Local cancel fails closed on snapshot RPC error (--keep-open) and archive RPC error
+        tdir_snap = self._create_task("t-can-snaperr", "c-can-snaperr", title="Snap err")
+
+        def rpc_snap_err(method: str, body: dict) -> dict:
+            raise RuntimeError("ls unavailable")
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=rpc_snap_err):
+            rc_se, out_se, err_se = _run_cli(["cancel", "t-can-snaperr", "--keep-open"])
+        self.assertEqual(rc_se, 1)
+        self.assertTrue((err_se or out_se).strip())
+        self.assertFalse((tdir_snap / "STOPPED.json").exists())
+        self.assertFalse(swarmer.read_json(tdir_snap / "meta.json").get("cancelled_at"))
+
+        tdir_arerr = self._create_task("t-can-arerr", "c-can-arerr", title="Archive err")
+
+        def rpc_archive_err(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_RUNNING"}}
+            if method == "ListConversations":
+                return {"conversations": []}
+            if method == "UpdateConversation":
+                raise RuntimeError("archive denied")
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=rpc_archive_err):
+            rc_ae, out_ae, err_ae = _run_cli(["cancel", "t-can-arerr"])
+        self.assertEqual(rc_ae, 1)
+        self.assertTrue((err_ae or out_ae).strip())
+        self.assertFalse((tdir_arerr / "STOPPED.json").exists())
+        self.assertFalse(swarmer.read_json(tdir_arerr / "meta.json").get("cancelled_at"))
+
+        # (b) Caller-self guard matching a child worker ID (refused exit 2 unless --force)
+        self._create_task("t-self-w", "c-coord-sw", title="Worker self guard", mode="swarm")
+
+        def rpc_worker_self(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_RUNNING"}}
+            if method == "ListConversations":
+                return {
+                    "conversations": [
+                        {"id": "w-caller-self", "state": {"runState": "RUN_STATE_RUNNING"}}
+                    ]
+                }
+            if method == "UpdateConversation":
+                return {}
+            return {}
+
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "w-caller-self"}):
+            with mock.patch.object(swarmer, "conversation_rpc", side_effect=rpc_worker_self):
+                rc_ws, _, err_ws = _run_cli(["cancel", "t-self-w"])
+                self.assertEqual(rc_ws, 2)
+                self.assertTrue(err_ws.strip())
+
+        # (c) wait preserves cancelled STOPPED.json for both local (any_running=True) and remote
+        tdir_lc = self._create_task("t-wait-lc", "c-wait-lc", title="Local cancelled")
+        swarmer.atomic_write_json(
+            tdir_lc / "STOPPED.json",
+            {
+                "schema_version": 1,
+                "task_id": "t-wait-lc",
+                "reason": "user_cancelled",
+                "error_class": "cancelled",
+                "error": "cancelled by user",
+            },
+        )
+
+        def rpc_still_running(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_RUNNING"}}
+            if method == "ListConversations":
+                return {"conversations": []}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=rpc_still_running):
+            rc_lc, out_lc, _ = _run_cli(["wait", "t-wait-lc", "--poll", "1", "--idle-grace", "0"])
+        self.assertEqual(rc_lc, 4)
+        self.assertIn("cancelled", out_lc)
+        self.assertTrue((tdir_lc / "STOPPED.json").exists())
+        self.assertEqual(
+            swarmer.read_json(tdir_lc / "STOPPED.json")["error_class"], "cancelled"
+        )
+
+        # Remote wait_remote_task preserves pre-existing cancelled STOPPED.json without polling SSH
+        tdir_rc = self._create_task(
+            "t-wait-rc",
+            "remote:cloud-1:t-wait-rc",
+            title="Remote cancelled",
+            execution_target="cloud-1",
+            extra_meta={"remote_task_dir": "/tmp/r-canc"},
+        )
+        swarmer.atomic_write_json(
+            tdir_rc / "STOPPED.json",
+            {
+                "schema_version": 1,
+                "task_id": "t-wait-rc",
+                "reason": "user_cancelled",
+                "error_class": "cancelled",
+                "error": "cancelled remotely",
+            },
+        )
+        meta_rc = swarmer.read_json(tdir_rc / "meta.json")
+        with mock.patch.object(
+            swarmer_remote,
+            "_ssh_python",
+            side_effect=AssertionError("should not poll SSH when already cancelled"),
+        ):
+            r_rc, r_msg = swarmer_remote.wait_remote_task(
+                meta_rc, {"ssh": "build-host"}, tdir_rc, poll=1, timeout=5
+            )
+        self.assertEqual(r_rc, 4)
+        self.assertIn("cancelled", r_msg)
+        self.assertEqual(
+            swarmer.read_json(tdir_rc / "STOPPED.json")["error_class"], "cancelled"
+        )
+
+        # Remote wait_remote_task preserves cancelled STOPPED.json written mid-poll (exited-without-done)
+        tdir_rm = self._create_task(
+            "t-wait-rm",
+            "remote:cloud-1:t-wait-rm",
+            title="Remote cancelled mid-poll",
+            execution_target="cloud-1",
+            extra_meta={"remote_task_dir": "/tmp/r-canc-mid"},
+        )
+        meta_rm = swarmer.read_json(tdir_rm / "meta.json")
+
+        def ssh_cancel_mid(ssh_host: str, script: str, payload: dict, timeout: int = 15) -> dict:
+            swarmer.atomic_write_json(
+                tdir_rm / "STOPPED.json",
+                {
+                    "schema_version": 1,
+                    "task_id": "t-wait-rm",
+                    "reason": "user_cancelled",
+                    "error_class": "cancelled",
+                    "error": "mid-poll cancel",
+                },
+            )
+            return {"done": False, "running": False}
+
+        with mock.patch.object(swarmer_remote, "_ssh_python", side_effect=ssh_cancel_mid):
+            rm_rc, rm_msg = swarmer_remote.wait_remote_task(
+                meta_rm, {"ssh": "build-host"}, tdir_rm, poll=1, timeout=5
+            )
+        self.assertEqual(rm_rc, 4)
+        self.assertIn("cancelled", rm_msg)
+        self.assertEqual(
+            swarmer.read_json(tdir_rm / "STOPPED.json")["error_class"], "cancelled"
+        )
+
+        # Remote wait_remote_task preserves cancelled STOPPED.json on SSH poll exception
+        tdir_re = self._create_task(
+            "t-wait-re",
+            "remote:cloud-1:t-wait-re",
+            title="Remote cancelled ssh err",
+            execution_target="cloud-1",
+            extra_meta={"remote_task_dir": "/tmp/r-canc-err"},
+        )
+        meta_re = swarmer.read_json(tdir_re / "meta.json")
+
+        def ssh_cancel_err(ssh_host: str, script: str, payload: dict, timeout: int = 15) -> dict:
+            swarmer.atomic_write_json(
+                tdir_re / "STOPPED.json",
+                {
+                    "schema_version": 1,
+                    "task_id": "t-wait-re",
+                    "reason": "user_cancelled",
+                    "error_class": "cancelled",
+                    "error": "ssh err after cancel",
+                },
+            )
+            raise RuntimeError("ssh reset")
+
+        with mock.patch.object(swarmer_remote, "_ssh_python", side_effect=ssh_cancel_err):
+            re_rc, re_msg = swarmer_remote.wait_remote_task(
+                meta_re, {"ssh": "build-host"}, tdir_re, poll=1, timeout=5
+            )
+        self.assertEqual(re_rc, 4)
+        self.assertIn("cancelled", re_msg)
+        self.assertEqual(
+            swarmer.read_json(tdir_re / "STOPPED.json")["error_class"], "cancelled"
+        )
+
+        # (d) Direct execution of swarmer_remote._REMOTE_CANCEL_SCRIPT
+        def run_cancel_script(payload: dict) -> dict:
+            proc = subprocess.run(
+                [sys.executable, "-c", swarmer_remote._REMOTE_CANCEL_SCRIPT],
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            return json.loads(proc.stdout)
+
+        rdir = self.root / "fake_remote_task"
+        rdir.mkdir()
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True,
+        )
+        try:
+            pid_file = rdir / "pid"
+            pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
+            sig_res = run_cancel_script({"remote_pid": None, "remote_task_dir": str(rdir)})
+            self.assertTrue(sig_res["ok"])
+            self.assertTrue(sig_res["signalled"])
+            self.assertFalse(sig_res["already_exited"])
+            self.assertEqual(sig_res["remote_pid"], proc.pid)
+            self.assertTrue(pid_file.exists())
+            proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        exited_res = run_cancel_script({"remote_pid": proc.pid, "remote_task_dir": str(rdir)})
+        self.assertTrue(exited_res["ok"])
+        self.assertTrue(exited_res["already_exited"])
+        self.assertFalse(exited_res["signalled"])
+
+        self_wrapper = (
+            "import io, json, os, sys; "
+            "sys.stdin = io.StringIO(json.dumps({'remote_pid': os.getpid(), 'remote_task_dir': ''})); "
+            f"exec({swarmer_remote._REMOTE_CANCEL_SCRIPT!r})"
+        )
+        self_proc = subprocess.run(
+            [sys.executable, "-c", self_wrapper],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        self_res = json.loads(self_proc.stdout)
+        self.assertFalse(self_res["ok"])
+        self.assertIn("unsafe pid", self_res["error"])
+
+        # (e) resume preserves old_meta["model"] over config default_model, updates verifier_model on 429 fallback, and honors --no-fallback
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps(
+                {
+                    "default_model": "carbon-high",
+                    "default_fallback_model": "neon-xhigh",
+                    "default_cross_verify": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        swarmer_common.clear_model_cooldown()
+        tdir_res = self._create_task(
+            "t-res-prev",
+            "c-res-prev",
+            title="Resume prev model",
+            mode="swarm",
+            extra_meta={
+                "model": "gemini-helium-xhigh",
+                "verifier_model": "gemini-helium-xhigh",
+                "cross_verify": False,
+            },
+        )
+        swarmer.atomic_write_json(
+            tdir_res / "STOPPED.json",
+            {"reason": "stopped_without_complete", "error_class": "idle_no_report"},
+        )
+        with mock.patch.object(
+            swarmer, "conversation_rpc", return_value={"conversation": {"id": "c-res-new-1"}}
+        ):
+            rc_rp, out_rp, err_rp = _run_cli(["resume", "t-res-prev"])
+            self.assertEqual(rc_rp, 0, msg=err_rp)
+            rp_info = json.loads(out_rp)
+            self.assertEqual(rp_info["model"], "gemini-helium-xhigh")
+            self.assertEqual(rp_info["verifier_model"], "gemini-helium-xhigh")
+
+            # 429 cooldown on helium -> fallback updates BOTH model AND inherited verifier_model to neon-xhigh
+            swarmer_common.record_model_cooldown("gemini-helium-xhigh", 300, "429 resume test")
+            rc_rf, out_rf, err_rf = _run_cli(["resume", "t-res-prev"])
+            self.assertEqual(rc_rf, 0, msg=err_rf)
+            rf_info = json.loads(out_rf)
+            self.assertEqual(rf_info["model"], "gemini-4-neon-xhigh")
+            self.assertEqual(rf_info["fallback_from"], "gemini-helium-xhigh")
+            self.assertEqual(rf_info["verifier_model"], "gemini-4-neon-xhigh")
+
+            # --no-fallback refuses resume while old_meta["model"] is in cooldown (exit 8)
+            rc_rnf, _, err_rnf = _run_cli(["resume", "t-res-prev", "--no-fallback"])
+            self.assertEqual(rc_rnf, 8)
+            self.assertIn("model_in_cooldown", err_rnf)
 
 
 if __name__ == "__main__":

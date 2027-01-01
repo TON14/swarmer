@@ -19,15 +19,19 @@ from typing import Any
 SCHEMA_VERSION = 1
 
 VALID_AUTO_ARCHIVE_MODES = ("ok", "all", "off")
+DEFAULT_MODEL = "gemini-helium-xhigh"
+DEFAULT_VERIFIER_MODEL = "gemini-helium-xhigh"
+CROSS_VERIFIER_MODEL = "gemini-4-neon-xhigh"
+
 DEFAULT_USER_CONFIG: dict[str, Any] = {
     "auto_archive": "ok",
     "auto_archive_on_resume": True,
     "auto_archive_keep_last": 10,
+    "default_model": DEFAULT_MODEL,
+    "default_fallback_model": CROSS_VERIFIER_MODEL,
+    "default_verifier_model": "",
+    "default_cross_verify": False,
 }
-
-DEFAULT_MODEL = "gemini-helium-xhigh"
-DEFAULT_VERIFIER_MODEL = "gemini-helium-xhigh"
-CROSS_VERIFIER_MODEL = "gemini-4-neon-xhigh"
 
 MODEL_ALIASES: dict[str, str] = {
     "helium-xhigh": "gemini-helium-xhigh",
@@ -189,6 +193,120 @@ def _parse_bool(val: Any, default: bool) -> bool:
         if low in {"0", "false", "no", "off"}:
             return False
     return default
+
+
+def _parse_optional_model(val: Any) -> tuple[bool, str]:
+    """Parse an optional model setting where "" or "none" explicitly clears it.
+
+    Returns `(is_present, resolved_model_or_empty)`.
+    """
+    if not isinstance(val, str):
+        return False, ""
+    stripped = val.strip()
+    if not stripped or stripped.lower() == "none":
+        return True, ""
+    return True, resolve_model(stripped)
+
+
+def resolve_model_defaults(
+    project_cfg: dict[str, Any] | None = None,
+    cli_model: str | None = None,
+    cli_fallback_model: str | None = None,
+    no_fallback: bool = False,
+    cli_verifier_model: str | None = None,
+    cli_cross_verify: bool | None = None,
+) -> dict[str, Any]:
+    """Resolve effective model and verification defaults with precedence:
+    CLI flag > `.swarmer.json` (`project_cfg`) > user `config.json` > `DEFAULT_USER_CONFIG`.
+    """
+    pcfg = project_cfg if isinstance(project_cfg, dict) else {}
+    ucfg = load_user_config()
+
+    model = resolve_model(str(DEFAULT_USER_CONFIG["default_model"]))
+    model_src = "default"
+    if isinstance(ucfg.get("default_model"), str) and ucfg["default_model"].strip():
+        model = resolve_model(ucfg["default_model"])
+        model_src = "user_config"
+    if isinstance(pcfg.get("default_model"), str) and pcfg["default_model"].strip():
+        model = resolve_model(pcfg["default_model"])
+        model_src = "project_config"
+    if isinstance(cli_model, str) and cli_model.strip():
+        model = resolve_model(cli_model)
+        model_src = "cli"
+
+    default_fb = DEFAULT_USER_CONFIG["default_fallback_model"]
+    fallback_model = resolve_model(str(default_fb)) if default_fb else ""
+    fallback_src = "default"
+    if "default_fallback_model" in ucfg:
+        present, parsed = _parse_optional_model(ucfg["default_fallback_model"])
+        if present:
+            fallback_model = parsed
+            fallback_src = "user_config"
+    if "default_fallback_model" in pcfg:
+        present, parsed = _parse_optional_model(pcfg["default_fallback_model"])
+        if present:
+            fallback_model = parsed
+            fallback_src = "project_config"
+    if no_fallback:
+        fallback_model = ""
+        fallback_src = "cli"
+    elif cli_fallback_model is not None:
+        present, parsed = _parse_optional_model(cli_fallback_model)
+        if present:
+            fallback_model = parsed
+            fallback_src = "cli"
+
+    cross_verify = bool(DEFAULT_USER_CONFIG["default_cross_verify"])
+    cross_src = "default"
+    if "default_cross_verify" in ucfg and ucfg["default_cross_verify"] is not None:
+        cross_verify = _parse_bool(ucfg["default_cross_verify"], cross_verify)
+        cross_src = "user_config"
+    if "default_cross_verify" in pcfg and pcfg["default_cross_verify"] is not None:
+        cross_verify = _parse_bool(pcfg["default_cross_verify"], cross_verify)
+        cross_src = "project_config"
+    if cli_cross_verify is not None:
+        cross_verify = bool(cli_cross_verify)
+        cross_src = "cli"
+
+    default_ver = DEFAULT_USER_CONFIG["default_verifier_model"]
+    raw_verifier = resolve_model(str(default_ver)) if default_ver else ""
+    verifier_src = "default"
+    if "default_verifier_model" in ucfg:
+        present, parsed = _parse_optional_model(ucfg["default_verifier_model"])
+        if present:
+            raw_verifier = parsed
+            verifier_src = "user_config"
+    if "default_verifier_model" in pcfg:
+        present, parsed = _parse_optional_model(pcfg["default_verifier_model"])
+        if present:
+            raw_verifier = parsed
+            verifier_src = "project_config"
+    if cli_verifier_model is not None:
+        present, parsed = _parse_optional_model(cli_verifier_model)
+        if present:
+            raw_verifier = parsed
+            verifier_src = "cli"
+
+    if raw_verifier:
+        verifier_model = raw_verifier
+    elif cross_verify:
+        verifier_model = CROSS_VERIFIER_MODEL
+    else:
+        verifier_model = model
+
+    return {
+        "model": model,
+        "fallback_model": fallback_model,
+        "verifier_model": verifier_model,
+        "raw_verifier_model": raw_verifier,
+        "cross_verify": cross_verify,
+        "sources": {
+            "model": model_src,
+            "fallback_model": fallback_src,
+            "verifier_model": verifier_src,
+            "cross_verify": cross_src,
+        },
+    }
 
 
 def resolve_archive_policy(

@@ -467,6 +467,297 @@ def cleanup_worktree(
     }
 
 
+def _git_combined_output(res: subprocess.CompletedProcess[str]) -> str:
+    return ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+
+
+def inspect_worktree_merge(
+    meta: dict[str, Any],
+    ff_only: bool = False,
+) -> dict[str, Any]:
+    """Inspect whether a task worktree branch can be merged into main repo HEAD without modifying disk."""
+    branch = str(meta.get("worktree_branch") or "").strip()
+    repo_str = str(meta.get("git_repo_root") or "").strip()
+    if not branch:
+        return {"ok": False, "exit_code": 2, "error": "missing worktree_branch"}
+    if not repo_str:
+        return {"ok": False, "exit_code": 2, "error": "missing git_repo_root"}
+
+    repo = Path(repo_str)
+    if not repo.exists() or not is_git_repo(repo):
+        return {"ok": False, "exit_code": 2, "error": f"invalid git repository: {repo_str}"}
+
+    if not _branch_exists(repo, branch):
+        if meta.get("merged_at"):
+            return {
+                "ok": True,
+                "exit_code": 0,
+                "dry_run": True,
+                "action": "already_merged",
+                "would_merge": False,
+                "already_merged": True,
+                "commits_ahead": 0,
+                "fast_forward_possible": False,
+                "conflict_detected": False,
+                "conflict_check": "not_needed",
+                "conflict_output": "",
+                "diff_stat": "",
+                "branch": branch,
+                "repo_root": str(repo),
+            }
+        return {"ok": False, "exit_code": 2, "error": f"branch not found: {branch}"}
+
+    commits_ahead = git_commits_since(repo, "HEAD", branch)
+    try:
+        is_ancestor = _run_git(repo, ["merge-base", "--is-ancestor", branch, "HEAD"], timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        is_ancestor = False
+    already_merged = commits_ahead == 0 and is_ancestor
+
+    try:
+        fast_forward_possible = (
+            _run_git(repo, ["merge-base", "--is-ancestor", "HEAD", branch], timeout=10).returncode == 0
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        fast_forward_possible = False
+
+    diff_stat = ""
+    if not already_merged:
+        try:
+            ds = _run_git(repo, ["diff", "--stat", f"HEAD...{branch}"], timeout=10)
+            if ds.returncode == 0 and ds.stdout.strip():
+                diff_stat = "\n".join(ds.stdout.strip().splitlines()[:30])
+        except (OSError, subprocess.TimeoutExpired):
+            diff_stat = ""
+
+    conflict_detected: bool | None = None
+    conflict_output = ""
+    conflict_check = "unsupported"
+    try:
+        mt = _run_git(repo, ["merge-tree", "--write-tree", "HEAD", branch], timeout=30)
+        if mt.returncode == 0:
+            conflict_detected = False
+            conflict_output = ""
+            conflict_check = "merge-tree"
+        elif mt.returncode == 1:
+            conflict_detected = True
+            conflict_output = _git_combined_output(mt)[:2000]
+            conflict_check = "merge-tree"
+        else:
+            conflict_detected = None
+            conflict_output = ""
+            conflict_check = "unsupported"
+    except (OSError, subprocess.TimeoutExpired):
+        conflict_detected = None
+        conflict_output = ""
+        conflict_check = "unsupported"
+
+    would_merge = (
+        (not already_merged)
+        and (conflict_detected is not True)
+        and (not ff_only or fast_forward_possible)
+    )
+    action = "already_merged" if already_merged else ("would_merge" if would_merge else "would_fail")
+    return {
+        "ok": True,
+        "exit_code": 0,
+        "dry_run": True,
+        "action": action,
+        "would_merge": would_merge,
+        "already_merged": already_merged,
+        "commits_ahead": commits_ahead,
+        "fast_forward_possible": fast_forward_possible,
+        "conflict_detected": conflict_detected,
+        "conflict_check": conflict_check,
+        "conflict_output": conflict_output,
+        "diff_stat": diff_stat,
+        "branch": branch,
+        "repo_root": str(repo),
+    }
+
+
+def merge_worktree(
+    meta: dict[str, Any],
+    config: dict[str, Any],
+    ff_only: bool = False,
+    squash: bool = False,
+    no_cleanup: bool = False,
+    dry_run: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Merge a task worktree branch into the main repository HEAD with fail-closed safety checks."""
+    if ff_only and squash:
+        return {
+            "ok": False,
+            "exit_code": 2,
+            "merged": False,
+            "error": "cannot combine --ff-only and --squash",
+        }
+
+    branch = str(meta.get("worktree_branch") or "").strip()
+    repo_str = str(meta.get("git_repo_root") or "").strip()
+    if not branch:
+        return {"ok": False, "exit_code": 2, "merged": False, "error": "missing worktree_branch"}
+    if not repo_str:
+        return {"ok": False, "exit_code": 2, "merged": False, "error": "missing git_repo_root"}
+
+    repo = Path(repo_str)
+    if not repo.exists() or not is_git_repo(repo):
+        return {
+            "ok": False,
+            "exit_code": 2,
+            "merged": False,
+            "error": f"invalid git repository: {repo_str}",
+        }
+
+    if not force:
+        dirty_repo = git_dirty_files(repo)
+        if dirty_repo:
+            return {
+                "ok": False,
+                "exit_code": 7,
+                "merged": False,
+                "action": "dirty_repo",
+                "branch": branch,
+                "dirty_count": len(dirty_repo),
+                "dirty_sample": dirty_repo[:10],
+                "error": f"main repository has {len(dirty_repo)} uncommitted/untracked file(s)",
+            }
+        wt_str = str(meta.get("worktree_path") or "").strip()
+        if wt_str:
+            wt_path = Path(wt_str)
+            if wt_path.exists() and is_git_repo(wt_path):
+                dirty_wt = git_dirty_files(wt_path)
+                if dirty_wt:
+                    return {
+                        "ok": False,
+                        "exit_code": 7,
+                        "merged": False,
+                        "action": "dirty_worktree",
+                        "branch": branch,
+                        "worktree_path": wt_str,
+                        "dirty_count": len(dirty_wt),
+                        "dirty_sample": dirty_wt[:10],
+                        "error": f"worktree has {len(dirty_wt)} uncommitted/untracked file(s)",
+                    }
+
+    info = inspect_worktree_merge(meta, ff_only=ff_only)
+    if not info.get("ok"):
+        res_err = dict(info)
+        res_err["merged"] = False
+        return res_err
+
+    if info.get("already_merged"):
+        if dry_run:
+            res_dry = dict(info)
+            res_dry["merged"] = False
+            res_dry["cleanup_result"] = None
+            return res_dry
+        cleanup_res = None if no_cleanup else cleanup_worktree(meta, config, force=force)
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "merged": False,
+            "action": "already_merged",
+            "branch": branch,
+            "merged_commit": git_head_sha(repo),
+            "commits_merged": 0,
+            "cleanup_result": cleanup_res,
+        }
+
+    if dry_run:
+        res_dry = dict(info)
+        res_dry["merged"] = False
+        return res_dry
+
+    def _abort_and_fail(err_msg: str) -> dict[str, Any]:
+        cleanup_cmd = ["reset", "--merge"] if squash else ["merge", "--abort"]
+        try:
+            _run_git(repo, cleanup_cmd, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        text = err_msg.strip() or "git merge failed"
+        return {
+            "ok": False,
+            "exit_code": 7,
+            "merged": False,
+            "action": "conflict_aborted",
+            "branch": branch,
+            "error": text[:500],
+            "conflict_output": text[:2000],
+        }
+
+    try:
+        if ff_only:
+            merge_res = _run_git(repo, ["merge", "--ff-only", branch], timeout=60)
+            if merge_res.returncode != 0:
+                return _abort_and_fail(
+                    _git_combined_output(merge_res)
+                    or f"git merge --ff-only failed (exit {merge_res.returncode})"
+                )
+        elif squash:
+            merge_res = _run_git(repo, ["merge", "--squash", branch], timeout=60)
+            if merge_res.returncode != 0:
+                return _abort_and_fail(
+                    _git_combined_output(merge_res)
+                    or f"git merge --squash failed (exit {merge_res.returncode})"
+                )
+            staged = _run_git(repo, ["diff", "--cached", "--quiet"], timeout=15)
+            if staged.returncode == 0:
+                try:
+                    _run_git(repo, ["reset", "--merge"], timeout=15)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                cleanup_res = None if no_cleanup else cleanup_worktree(meta, config, force=force)
+                return {
+                    "ok": True,
+                    "exit_code": 0,
+                    "merged": False,
+                    "action": "already_merged",
+                    "branch": branch,
+                    "merged_commit": git_head_sha(repo),
+                    "commits_merged": 0,
+                    "cleanup_result": cleanup_res,
+                }
+            if staged.returncode != 1:
+                return _abort_and_fail(
+                    _git_combined_output(staged)
+                    or f"git diff --cached --quiet failed (exit {staged.returncode})"
+                )
+            title = meta.get("title") or meta["task_id"]
+            commit_msg = f"Swarmer: {title} ({meta['task_id']})"
+            commit_res = _run_git(repo, ["commit", "-m", commit_msg], timeout=30)
+            if commit_res.returncode != 0:
+                return _abort_and_fail(
+                    _git_combined_output(commit_res)
+                    or f"git commit failed after squash (exit {commit_res.returncode})"
+                )
+        else:
+            merge_res = _run_git(repo, ["merge", "--no-edit", branch], timeout=60)
+            if merge_res.returncode != 0:
+                return _abort_and_fail(
+                    _git_combined_output(merge_res)
+                    or f"git merge failed (exit {merge_res.returncode})"
+                )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return _abort_and_fail(str(exc))
+
+    new_head = git_head_sha(repo)
+    merged_at = now_iso()
+    cleanup_res = None if no_cleanup else cleanup_worktree(meta, config, force=bool(squash or force))
+    return {
+        "ok": True,
+        "exit_code": 0,
+        "merged": True,
+        "action": "fast_forwarded" if ff_only else ("squashed" if squash else "merged"),
+        "branch": branch,
+        "merged_commit": new_head,
+        "merged_at": merged_at,
+        "commits_merged": info["commits_ahead"],
+        "cleanup_result": cleanup_res,
+    }
+
+
 def _read_proc_meminfo_gb() -> tuple[float | None, float | None]:
     meminfo = Path("/proc/meminfo")
     if not meminfo.exists():

@@ -325,6 +325,103 @@ if log_file.exists():
 print(json.dumps(out))
 """
 
+_REMOTE_CANCEL_SCRIPT = r"""
+import json, os, signal, sys
+from pathlib import Path
+
+def _parse_int(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    return None
+
+payload = json.loads(sys.stdin.read())
+rdir_raw = str(payload.get("remote_task_dir") or "").strip()
+
+pid = _parse_int(payload.get("remote_pid"))
+if pid is None or pid <= 0:
+    file_pid = None
+    if rdir_raw:
+        pid_file = Path(os.path.expanduser(rdir_raw)) / "pid"
+        if pid_file.exists():
+            try:
+                file_pid = _parse_int(pid_file.read_text(encoding="utf-8"))
+            except OSError:
+                file_pid = None
+    if file_pid is not None:
+        pid = file_pid
+
+out = {
+    "ok": False,
+    "remote_pid": pid,
+    "signal": "SIGTERM",
+    "signalled": False,
+    "already_exited": False,
+    "error": "",
+}
+
+if pid is None:
+    out["error"] = "missing or invalid remote_pid"
+    print(json.dumps(out))
+    raise SystemExit(0)
+
+my_pid = os.getpid()
+try:
+    my_pgid = os.getpgid(0)
+except OSError:
+    my_pgid = None
+
+if pid <= 0 or pid == my_pid or (my_pgid is not None and pid == my_pgid):
+    out["error"] = f"refusing to signal unsafe pid {pid}"
+    print(json.dumps(out))
+    raise SystemExit(0)
+
+try:
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            os.kill(pid, signal.SIGTERM)
+    else:
+        os.kill(pid, signal.SIGTERM)
+    out["ok"] = True
+    out["signalled"] = True
+except ProcessLookupError:
+    out["ok"] = True
+    out["already_exited"] = True
+except PermissionError as exc:
+    out["error"] = str(exc)
+except Exception as exc:
+    out["error"] = str(exc)
+
+print(json.dumps(out))
+"""
+
+
+def _parse_pid(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    return None
+
 
 def _sha256_file(path: Path) -> str | None:
     if not path.is_file():
@@ -595,6 +692,94 @@ def poll_remote_task(meta: dict[str, Any], target_cfg: dict[str, Any]) -> dict[s
     return _ssh_python(ssh_host, _REMOTE_POLL_SCRIPT, {"remote_task_dir": rdir}, timeout=15)
 
 
+def cancel_remote_task(
+    meta: dict[str, Any],
+    target_cfg: dict[str, Any],
+    reason: str = "",
+) -> dict[str, Any]:
+    """Send SIGTERM to a detached remote task's process group without deleting remote files."""
+    is_cfg_dict = isinstance(target_cfg, dict)
+    target_name = str(meta.get("execution_target") or (target_cfg.get("name") if is_cfg_dict else "") or "")
+    ssh_host = str(target_cfg.get("ssh") or "").strip() if is_cfg_dict else ""
+    fallback_pid = _parse_pid(meta.get("remote_pid"))
+
+    if not ssh_host:
+        return {
+            "ok": False,
+            "target": target_name,
+            "ssh": "",
+            "remote_pid": fallback_pid,
+            "signal": "SIGTERM",
+            "signalled": False,
+            "already_exited": False,
+            "error": "missing ssh host",
+        }
+
+    payload = {
+        "remote_pid": meta.get("remote_pid"),
+        "remote_task_dir": str(meta.get("remote_task_dir") or ""),
+        "reason": reason,
+    }
+    try:
+        res = _ssh_python(ssh_host, _REMOTE_CANCEL_SCRIPT, payload, timeout=15)
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+        return {
+            "ok": False,
+            "target": target_name,
+            "ssh": ssh_host,
+            "remote_pid": fallback_pid,
+            "signal": "SIGTERM",
+            "signalled": False,
+            "already_exited": False,
+            "error": str(exc),
+        }
+
+    if not isinstance(res, dict):
+        return {
+            "ok": False,
+            "target": target_name,
+            "ssh": ssh_host,
+            "remote_pid": fallback_pid,
+            "signal": "SIGTERM",
+            "signalled": False,
+            "already_exited": False,
+            "error": "invalid response from remote cancel script",
+        }
+
+    return {
+        "ok": bool(res.get("ok", False)),
+        "target": target_name,
+        "ssh": ssh_host,
+        "remote_pid": _parse_pid(res.get("remote_pid")) if "remote_pid" in res else fallback_pid,
+        "signal": "SIGTERM",
+        "signalled": bool(res.get("signalled", False)),
+        "already_exited": bool(res.get("already_exited", False)),
+        "error": str(res.get("error") or ""),
+    }
+
+
+def _read_cancelled_stopped(tdir: Path) -> dict[str, Any] | None:
+    stopped_path = tdir / "STOPPED.json"
+    if not stopped_path.exists():
+        return None
+    try:
+        data = json.loads(stopped_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if isinstance(data, dict) and data.get("error_class") == "cancelled":
+        return data
+    return None
+
+
+def _format_cancelled_remote_msg(meta: dict[str, Any], target_name: str, stopped: dict[str, Any]) -> str:
+    reason = str(stopped.get("error") or stopped.get("reason") or "user_cancelled")
+    return (
+        f"## Remote Task Needs Attention: {meta['title']} (`{meta['task_id']}`)\n"
+        f"- **Status**: `needs_attention` (`cancelled`, `{stopped.get('reason') or 'user_cancelled'}`) | **Target**: `{target_name}`\n"
+        f"- **Reason**: `{reason[:400]}`"
+    )
+
+
 def wait_remote_task(
     meta: dict[str, Any],
     target_cfg: dict[str, Any],
@@ -612,9 +797,16 @@ def wait_remote_task(
             rep = tdir / "report.md"
             return 0, rep.read_text(encoding="utf-8").strip() if rep.exists() else (tdir / "DONE.json").read_text(encoding="utf-8").strip()
 
+        cancelled = _read_cancelled_stopped(tdir)
+        if cancelled is not None:
+            return 4, _format_cancelled_remote_msg(meta, target_name, cancelled)
+
         try:
             polled = poll_remote_task(meta, target_cfg)
         except Exception as exc:  # noqa: BLE001
+            cancelled = _read_cancelled_stopped(tdir)
+            if cancelled is not None:
+                return 4, _format_cancelled_remote_msg(meta, target_name, cancelled)
             if (time.time() - t_start) >= timeout:
                 return 5, f"## Remote Task Wait Timed Out: {meta['title']} (`{task_id}`)\n- SSH poll error: {exc}"
             time.sleep(max(3.0, poll))
@@ -660,6 +852,10 @@ def wait_remote_task(
                 atomic_write_json(tdir / "DONE.json", done_payload)
                 return 0, report_text.strip()
 
+            cancelled = _read_cancelled_stopped(tdir)
+            if cancelled is not None:
+                return 4, _format_cancelled_remote_msg(meta, target_name, cancelled)
+
             err_class, retry_s = classify_failure("ERROR", stderr, summary)
             if err_class == "quota_429" and retry_s:
                 record_model_cooldown(meta.get("model", ""), retry_s, reason="quota_429", task_id=task_id)
@@ -682,6 +878,10 @@ def wait_remote_task(
             return 4, msg
 
         if not polled.get("running"):
+            cancelled = _read_cancelled_stopped(tdir)
+            if cancelled is not None:
+                return 4, _format_cancelled_remote_msg(meta, target_name, cancelled)
+
             tail = str(polled.get("log_tail") or "")
             err_class, retry_s = classify_failure("ERROR", tail, "")
             if err_class == "quota_429" and retry_s:
