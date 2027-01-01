@@ -4,6 +4,7 @@ attestation, 429 cooldowns, resume, invariants/pulse, and remote targets)."""
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import os
@@ -20,10 +21,12 @@ from unittest import mock
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+import post_compact_hook  # noqa: E402
 import stop_guard  # noqa: E402
 import swarmer  # noqa: E402
 import swarmer_common  # noqa: E402
 import swarmer_git  # noqa: E402
+import swarmer_ops  # noqa: E402
 import swarmer_remote  # noqa: E402
 
 
@@ -3317,7 +3320,7 @@ print(json.dumps({{"conversation_id": "rem-c2", "result": "ro check"}}))
     def test_ci_workflow_and_plugin_manifest_v13(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         plugin = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.3.0")
+        self.assertEqual(plugin["version"], "1.3.1")
 
         ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertNotIn("\t", ci_text)
@@ -3598,6 +3601,845 @@ print(json.dumps({{"conversation_id": "rem-nested", "result": "nested committed"
         rc_pu, out_pu, _ = _run_cli(["init", "--dry-run", "--cwd", str(pp_ut)])
         self.assertEqual(rc_pu, 0)
         self.assertEqual(json.loads(out_pu)["detected_test_cmd"], "python3 -m unittest discover -s tests -v")
+
+
+class TestSwarmerPostCompactHook(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state_dir = self.root / "state"
+        self.app_data = self.root / "appdata"
+        self.workspace = self.root / "ws"
+        self.workspace.mkdir(parents=True)
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "SWARMER_STATE_DIR": str(self.state_dir),
+                "SWARMER_NO_DETACH": "1",
+                "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
+                "ANTIGRAVITY_PROJECT_ID": "proj-hook",
+                "ANTIGRAVITY_CONVERSATION_ID": "coord-hook-1",
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
+                "ANTIGRAVITY_CSRF_TOKEN": "bogus-token",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+
+    def tearDown(self) -> None:
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def _run_hook(
+        self,
+        payload: dict | str,
+        *,
+        direct_exec: bool = False,
+        extra_env: dict[str, str] | None = None,
+    ) -> dict:
+        script = SCRIPTS_DIR / "post_compact_hook.py"
+        cmd = [str(script)] if direct_exec else [sys.executable, str(script)]
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        raw_in = payload if isinstance(payload, str) else json.dumps(payload)
+        proc = subprocess.run(
+            cmd,
+            input=raw_in,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr!r} stdout={proc.stdout!r}")
+        self.assertEqual(proc.stderr, "", msg=f"unexpected stderr: {proc.stderr!r}")
+        return json.loads(proc.stdout)
+
+    def _create_task(
+        self,
+        task_id: str,
+        conv_id: str,
+        *,
+        title: str | None = None,
+        project_key: str = "proj-hook",
+        project_id: str = "proj-hook",
+        execution_target: str = "local",
+        created_ts: float | None = None,
+        extra_meta: dict | None = None,
+    ) -> Path:
+        tdir = self.state_dir / "tasks" / task_id
+        tdir.mkdir(parents=True, exist_ok=True)
+        meta: dict = {
+            "task_id": task_id,
+            "title": title or task_id,
+            "conversation_id": conv_id,
+            "execution_target": execution_target,
+            "project_key": project_key,
+            "project_id": project_id,
+            "cwd": str(self.workspace),
+            "mode": "single",
+            "access": "rw",
+            "model": "gemini-helium-xhigh",
+            "created_ts": time.time() if created_ts is None else created_ts,
+            "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        if extra_meta:
+            meta.update(extra_meta)
+        swarmer.atomic_write_json(tdir / "meta.json", meta)
+        return tdir
+
+    def _coord_file(self, cid: str) -> Path:
+        return self.state_dir / "coordinators" / f"{cid}.json"
+
+    def test_noop_non_swarmer_child_and_invocation_num(self) -> None:
+        # 1. Non-Swarmer chat -> instant {} and no coordinators/ directory created
+        tp = _write_transcript(
+            self.app_data,
+            "plain-chat",
+            [{"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 5}],
+        )
+        res = self._run_hook(
+            {
+                "conversationId": "plain-chat",
+                "invocationNum": 0,
+                "lastUserInput": "Hello, help me debug /swarmerbar foo",
+                "cwd": str(self.workspace),
+                "transcriptPath": str(tp),
+            }
+        )
+        self.assertEqual(res, {})
+        self.assertFalse((self.state_dir / "coordinators").exists())
+
+        # Empty/whitespace conversationId -> instant {} without mkdir
+        self.assertEqual(
+            self._run_hook({"conversationId": "   ", "invocationNum": 0, "lastUserInput": "/swarmer"}),
+            {},
+        )
+        self.assertFalse((self.state_dir / "coordinators").exists())
+
+        # 2. Swarmer child session -> instant {} even with SYSTEM CHECKPOINT and /swarmer
+        child_tp = _write_transcript(
+            self.app_data,
+            "child-hook-1",
+            [{"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 9}],
+        )
+        swarmer.atomic_write_json(
+            self.state_dir / "by_conv" / "child-hook-1.json",
+            {"task_id": "t-child", "task_dir": str(self.state_dir / "tasks" / "t-child")},
+        )
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "conversationId": "child-hook-1",
+                    "invocationNum": 0,
+                    "lastUserInput": "/swarmer run nested",
+                    "cwd": str(self.workspace),
+                    "transcriptPath": str(child_tp),
+                }
+            ),
+            {},
+        )
+        self.assertFalse((self.state_dir / "coordinators").exists())
+
+        # 3. invocationNum != 0 (including bool/invalid/float/negative) -> instant {}
+        coord_tp = _write_transcript(
+            self.app_data,
+            "coord-inv-1",
+            [{"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 12}],
+        )
+        swarmer_common.register_coordinator_session(
+            "coord-inv-1",
+            "proj-hook",
+            str(self.workspace),
+            project_id="proj-hook",
+            transcript_path=self.root / "empty.jsonl",
+        )
+        before = swarmer.read_json(self._coord_file("coord-inv-1"))
+        for bad_inv in (1, 2, -1, True, False, "abc", 1.5):
+            res_inv = self._run_hook(
+                {
+                    "conversationId": "coord-inv-1",
+                    "invocationNum": bad_inv,
+                    "transcriptPath": str(coord_tp),
+                }
+            )
+            self.assertEqual(res_inv, {}, msg=f"expected no-op for invocationNum={bad_inv!r}")
+        self.assertEqual(swarmer.read_json(self._coord_file("coord-inv-1")), before)
+
+        # Valid zero forms pass the guard (None, 0, "0", 0.0)
+        for idx, zero_inv in enumerate((None, 0, "0", 0.0)):
+            cid = f"coord-zero-{idx}"
+            tp_z = _write_transcript(
+                self.app_data,
+                cid,
+                [{"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 3}],
+            )
+            swarmer_common.register_coordinator_session(
+                cid,
+                "proj-hook",
+                str(self.workspace),
+                project_id="proj-hook",
+                transcript_path=self.root / "empty.jsonl",
+            )
+            ev: dict = {"conversationId": cid, "transcriptPath": str(tp_z)}
+            if zero_inv is not None:
+                ev["invocationNum"] = zero_inv
+            res_z = self._run_hook(ev)
+            self.assertIn("injectSteps", res_z, msg=f"expected inject for invocationNum={zero_inv!r}")
+
+    def test_swarmer_auto_register_idempotency_and_second_compaction(self) -> None:
+        cid = "coord-seq-1"
+        tp = _write_transcript(
+            self.app_data,
+            cid,
+            [{"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 10}],
+        )
+        # First /swarmer turn registers coordinator with existing checkpoint watermark, no injection
+        res0 = self._run_hook(
+            {
+                "conversationId": cid,
+                "invocationNum": 0,
+                "lastUserInput": "please run /SWARMER now",
+                "cwd": str(self.workspace),
+                "transcriptPath": str(tp),
+            }
+        )
+        self.assertEqual(res0, {})
+        coord = swarmer.read_json(self._coord_file(cid))
+        self.assertEqual(coord["project_key"], "proj-hook")
+        self.assertEqual(coord["cwd"], str(self.workspace))
+        self.assertEqual(coord["last_checkpoint_count"], 1)
+        self.assertEqual(coord["last_checkpoint_step"], 10)
+        self.assertIsNone(coord["last_injected_at"])
+
+        # Repeated turn with no new CHECKPOINT -> {}
+        self.assertEqual(
+            self._run_hook({"conversationId": cid, "invocationNum": 0, "transcriptPath": str(tp)}),
+            {},
+        )
+
+        # First new CHECKPOINT -> injects ONCE
+        _write_transcript(
+            self.app_data,
+            cid,
+            [
+                {"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 10},
+                {"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 25},
+            ],
+        )
+        res1 = self._run_hook({"conversationId": cid, "invocationNum": 0, "transcriptPath": str(tp)})
+        self.assertIn("injectSteps", res1)
+        coord1 = swarmer.read_json(self._coord_file(cid))
+        self.assertEqual(coord1["last_checkpoint_count"], 2)
+        self.assertEqual(coord1["last_checkpoint_step"], 25)
+        self.assertIsNotNone(coord1["last_injected_at"])
+
+        # Repeated invocationNum == 0 with same transcript -> {} (idempotent)
+        self.assertEqual(
+            self._run_hook({"conversationId": cid, "invocationNum": 0, "transcriptPath": str(tp)}),
+            {},
+        )
+
+        # Second new CHECKPOINT (higher count, missing step_index) -> triggers again
+        _write_transcript(
+            self.app_data,
+            cid,
+            [
+                {"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 10},
+                {"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 25},
+                {"type": "CHECKPOINT", "source": "SYSTEM"},
+            ],
+        )
+        res2 = self._run_hook({"conversationId": cid, "invocationNum": 0, "transcriptPath": str(tp)})
+        self.assertIn("injectSteps", res2)
+        coord2 = swarmer.read_json(self._coord_file(cid))
+        self.assertEqual(coord2["last_checkpoint_count"], 3)
+        self.assertEqual(coord2["last_checkpoint_step"], 25)
+
+        # Higher step_index even when count is lower/equal (e.g. rotated transcript) -> triggers again
+        _write_transcript(
+            self.app_data,
+            cid,
+            [{"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 99}],
+        )
+        res3 = self._run_hook({"conversationId": cid, "invocationNum": 0, "transcriptPath": str(tp)})
+        self.assertIn("injectSteps", res3)
+        coord3 = swarmer.read_json(self._coord_file(cid))
+        self.assertEqual(coord3["last_checkpoint_count"], 1)
+        self.assertEqual(coord3["last_checkpoint_step"], 99)
+
+    def test_ignores_non_system_checkpoints_and_scanner_edge_cases(self) -> None:
+        cid = "coord-noise-1"
+        tp = _write_transcript(
+            self.app_data,
+            cid,
+            [
+                {"type": "CHECKPOINT", "source": "MODEL", "step_index": 1},
+                {"type": "CHECKPOINT", "source": "TOOL", "step_index": 2},
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "content": 'Saw {"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 3}',
+                },
+                {"type": "TOOL_RESPONSE", "source": "TOOL", "content": "CHECKPOINT reached"},
+            ],
+        )
+        # Append a malformed JSON line that contains "CHECKPOINT"
+        with tp.open("a", encoding="utf-8") as fh:
+            fh.write('{"type": "CHECKPOINT", broken json\n')
+
+        swarmer_common.register_coordinator_session(
+            cid,
+            "proj-hook",
+            str(self.workspace),
+            project_id="proj-hook",
+            transcript_path=self.root / "missing.jsonl",
+        )
+        self.assertEqual(
+            self._run_hook({"conversationId": cid, "invocationNum": 0, "transcriptPath": str(tp)}),
+            {},
+        )
+        self.assertEqual(swarmer_common.scan_transcript_checkpoints(tp), (0, -1))
+        self.assertEqual(swarmer_common.scan_transcript_checkpoints(self.root / "nope.jsonl"), (0, -1))
+
+        # Edge cases: omitted source defaults to SYSTEM; bool/negative/str step_index ignored
+        edge_tp = self.root / "edge.jsonl"
+        edge_tp.write_text(
+            "\n".join(
+                [
+                    json.dumps({"type": "CHECKPOINT", "step_index": True}),
+                    json.dumps({"type": "CHECKPOINT", "source": "SYSTEM", "step_index": False}),
+                    json.dumps({"type": "CHECKPOINT", "source": "SYSTEM", "step_index": -5}),
+                    json.dumps({"type": "CHECKPOINT", "source": "SYSTEM", "step_index": "42"}),
+                    json.dumps({"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 7}),
+                    json.dumps({"type": "CHECKPOINT", "source": "USER", "step_index": 100}),
+                    "plain line without marker",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(swarmer_common.scan_transcript_checkpoints(edge_tp), (5, 7))
+
+        empty_tp = self.root / "empty_only.jsonl"
+        empty_tp.write_text("", encoding="utf-8")
+        self.assertEqual(swarmer_common.scan_transcript_checkpoints(empty_tp), (0, -1))
+
+    def test_protojson_schema_zero_rpc_and_offline_bootstrap(self) -> None:
+        # Ensure post_compact_hook AST never imports or references RPC helpers or urllib
+        hook_src = (SCRIPTS_DIR / "post_compact_hook.py").read_text(encoding="utf-8")
+        hook_tree = ast.parse(hook_src)
+        imported: set[str] = set()
+        referenced: set[str] = set()
+        for node in ast.walk(hook_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    imported.add(node.module)
+                for alias in node.names:
+                    imported.add(alias.name)
+            elif isinstance(node, ast.Name):
+                referenced.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                referenced.add(node.attr)
+        self.assertNotIn("conversation_rpc", imported | referenced)
+        self.assertNotIn("live_conversation_snapshot", imported | referenced)
+        self.assertFalse(any(m == "urllib" or m.startswith("urllib.") for m in imported))
+
+        # Populate invariants, rolling memory, active local/remote tasks, and finished tasks
+        swarmer_common.pin_invariant("proj-hook", "Never bypass hooks in tests")
+        swarmer_common.append_memory_entry("proj-hook", "- [2027-01-01] Kept offline recovery fast")
+        now = time.time()
+        self._create_task("t-act-loc", "c-act-loc", title="Active local task", created_ts=now)
+        self._create_task(
+            "t-act-rem",
+            "remote:cloud-1:t-act-rem",
+            title="Active remote task",
+            execution_target="cloud-1",
+            created_ts=now - 5,
+        )
+        wt_dir = self.root / "wt_dup"
+        t_m1 = self._create_task(
+            "t-fin-merged",
+            "c-fin-merged",
+            title="Merged branch task",
+            created_ts=now - 10,
+            extra_meta={
+                "worktree_path": str(wt_dir),
+                "worktree_branch": "swarmer/merged-br",
+                "merged_at": "2027-01-01T00:00:00Z",
+            },
+        )
+        swarmer.atomic_write_json(t_m1 / "DONE.json", {"status": "ok"})
+        t_u1 = self._create_task(
+            "t-fin-unmerged",
+            "c-fin-unmerged",
+            title="Unmerged branch task",
+            created_ts=now - 20,
+            extra_meta={
+                "worktree_path": f"{wt_dir}/sub/..",
+                "worktree_branch": "swarmer/unmerged-br",
+                "git_repo_root": str(self.workspace),
+            },
+        )
+        swarmer.atomic_write_json(t_u1 / "DONE.json", {"status": "ok"})
+        t_clean = self._create_task(
+            "t-fin-clean",
+            "c-fin-clean",
+            title="Cleaned worktree task",
+            created_ts=now - 30,
+            extra_meta={
+                "worktree_path": str(self.root / "wt_cleaned"),
+                "worktree_cleaned_at": "2027-01-01T01:00:00Z",
+            },
+        )
+        swarmer.atomic_write_json(t_clean / "DONE.json", {"status": "ok"})
+
+        # Offline digest skips collect_worktree_hygiene and git subprocesses completely
+        with mock.patch.object(
+            swarmer_ops,
+            "collect_worktree_hygiene",
+            side_effect=AssertionError("offline bootstrap must skip collect_worktree_hygiene"),
+        ):
+            with mock.patch(
+                "subprocess.run",
+                side_effect=AssertionError("offline bootstrap must not spawn git subprocesses"),
+            ):
+                digest = swarmer_ops.build_bootstrap_digest(
+                    cwd=self.workspace,
+                    project_id="proj-hook",
+                    limit=5,
+                    offline=True,
+                )
+        self.assertTrue(digest["offline"])
+        self.assertEqual(
+            digest["worktree_hygiene"],
+            {"uncleaned_count": 1, "uncleaned_mb": 0.0, "warning": None, "worktrees": []},
+        )
+        recent_by_id = {t["task_id"]: t for t in digest["recent_tasks"]}
+        self.assertIs(recent_by_id["t-fin-merged"]["worktree_merged"], True)
+        self.assertIsNone(recent_by_id["t-fin-unmerged"]["worktree_merged"])
+        active_by_id = {t["task_id"]: t for t in digest["active_tasks"]}
+        self.assertEqual(active_by_id["t-act-rem"]["status"], "active_remote:cloud-1")
+        self.assertIn("## Worktree Hygiene: 1 uncleaned (offline)", digest["markdown"])
+
+        # Subprocess hook invocation with bogus LS env succeeds with strict protojson schema
+        cid = "coord-schema-1"
+        tp = _write_transcript(
+            self.app_data,
+            cid,
+            [{"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 4}],
+        )
+        swarmer_common.register_coordinator_session(
+            cid,
+            "proj-hook",
+            str(self.workspace),
+            project_id="proj-hook",
+            transcript_path=self.root / "empty.jsonl",
+        )
+        res = self._run_hook(
+            {"conversationId": cid, "invocationNum": 0, "transcriptPath": str(tp)},
+            extra_env={"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1", "ANTIGRAVITY_CSRF_TOKEN": "bogus"},
+        )
+        self.assertEqual(set(res.keys()), {"injectSteps"})
+        self.assertIsInstance(res["injectSteps"], list)
+        self.assertEqual(len(res["injectSteps"]), 1)
+        entry = res["injectSteps"][0]
+        self.assertEqual(set(entry.keys()), {"systemMessage"})
+        sys_msg = entry["systemMessage"]
+        self.assertEqual(set(sys_msg.keys()), {"systemMessage", "metadata"})
+        metadata = sys_msg["metadata"]
+        self.assertEqual(set(metadata.keys()), {"user_markdown"})
+        self.assertIn("1 инвариантов, 2 активных / 3 недавних задач", metadata["user_markdown"])
+        body = sys_msg["systemMessage"]
+        self.assertIn("Never bypass hooks in tests", body)
+        self.assertIn("Kept offline recovery fast", body)
+        self.assertIn("Active local task", body)
+        self.assertIn("Active remote task", body)
+        self.assertIn("Merged branch task", body)
+        self.assertIn("## Worktree Hygiene: 1 uncleaned (offline)", body)
+
+        # In-process check proving zero RPC calls even if conversation_rpc / urlopen explode
+        cid2 = "coord-schema-2"
+        tp2 = _write_transcript(
+            self.app_data,
+            cid2,
+            [{"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 6}],
+        )
+        swarmer_common.register_coordinator_session(
+            cid2,
+            "proj-hook",
+            str(self.workspace),
+            project_id="proj-hook",
+            transcript_path=self.root / "empty.jsonl",
+        )
+        out_buf = io.StringIO()
+        with mock.patch.object(
+            swarmer,
+            "conversation_rpc",
+            side_effect=AssertionError("hook must never call conversation_rpc"),
+        ):
+            with mock.patch(
+                "urllib.request.urlopen",
+                side_effect=AssertionError("hook must never call urlopen"),
+            ):
+                with mock.patch.object(
+                    sys,
+                    "stdin",
+                    io.StringIO(
+                        json.dumps({"conversationId": cid2, "invocationNum": 0, "transcriptPath": str(tp2)})
+                    ),
+                ):
+                    with redirect_stdout(out_buf):
+                        rc = post_compact_hook.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(set(json.loads(out_buf.getvalue()).keys()), {"injectSteps"})
+
+    def test_auto_bootstrap_policy_precedence_and_config_cli(self) -> None:
+        # Backward compatibility of resolve_archive_policy
+        arch_pol = swarmer_common.resolve_archive_policy({})
+        self.assertEqual(
+            set(arch_pol.keys()),
+            {"auto_archive", "auto_archive_on_resume", "auto_archive_keep_last", "sources"},
+        )
+
+        # Default config show exposes auto_bootstrap_after_compact + source="default"
+        rc_s0, out_s0, err_s0 = _run_cli(["config", "show", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_s0, 0, msg=err_s0)
+        s0 = json.loads(out_s0)
+        self.assertIs(s0["effective"]["auto_bootstrap_after_compact"], True)
+        self.assertEqual(s0["sources"]["auto_bootstrap_after_compact"], "default")
+
+        # Invalid value -> exit 2
+        rc_bad, _, err_bad = _run_cli(["config", "set", "auto_bootstrap_after_compact", "maybe"])
+        self.assertEqual(rc_bad, 2)
+        self.assertIn("auto_bootstrap_after_compact", err_bad)
+
+        cid = "coord-optout-1"
+        tp = _write_transcript(
+            self.app_data,
+            cid,
+            [{"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 8}],
+        )
+        swarmer_common.register_coordinator_session(
+            cid,
+            "proj-hook",
+            str(self.workspace),
+            project_id="proj-hook",
+            transcript_path=self.root / "empty.jsonl",
+        )
+        orig_coord = swarmer.read_json(self._coord_file(cid))
+
+        # User config false disables injection without mutating watermark
+        rc_set_f, _, err_set_f = _run_cli(["config", "set", "auto_bootstrap_after_compact", "false"])
+        self.assertEqual(rc_set_f, 0, msg=err_set_f)
+        rc_sf, out_sf, _ = _run_cli(["config", "show", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_sf, 0)
+        sf = json.loads(out_sf)
+        self.assertIs(sf["effective"]["auto_bootstrap_after_compact"], False)
+        self.assertEqual(sf["sources"]["auto_bootstrap_after_compact"], "user_config")
+        self.assertEqual(
+            self._run_hook({"conversationId": cid, "invocationNum": 0, "transcriptPath": str(tp)}),
+            {},
+        )
+        self.assertEqual(swarmer.read_json(self._coord_file(cid)), orig_coord)
+
+        # User false + project .swarmer.json true -> project wins, hook injects!
+        proj_cfg_file = self.workspace / ".swarmer.json"
+        proj_cfg_file.write_text(json.dumps({"auto_bootstrap_after_compact": True}), encoding="utf-8")
+        rc_sp1, out_sp1, _ = _run_cli(["config", "show", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_sp1, 0)
+        sp1 = json.loads(out_sp1)
+        self.assertIs(sp1["effective"]["auto_bootstrap_after_compact"], True)
+        self.assertEqual(sp1["sources"]["auto_bootstrap_after_compact"], "project_config")
+        self.assertIn(
+            "injectSteps",
+            self._run_hook({"conversationId": cid, "invocationNum": 0, "transcriptPath": str(tp)}),
+        )
+
+        # User true + project .swarmer.json false -> project wins, hook skips without mutating watermark
+        rc_set_t, _, _ = _run_cli(["config", "set", "auto_bootstrap_after_compact", "true"])
+        self.assertEqual(rc_set_t, 0)
+        proj_cfg_file.write_text(json.dumps({"auto_bootstrap_after_compact": False}), encoding="utf-8")
+        _write_transcript(
+            self.app_data,
+            cid,
+            [
+                {"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 8},
+                {"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 16},
+            ],
+        )
+        coord_before_proj_off = swarmer.read_json(self._coord_file(cid))
+        rc_sp2, out_sp2, _ = _run_cli(["config", "show", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_sp2, 0)
+        sp2 = json.loads(out_sp2)
+        self.assertIs(sp2["effective"]["auto_bootstrap_after_compact"], False)
+        self.assertEqual(sp2["sources"]["auto_bootstrap_after_compact"], "project_config")
+        self.assertEqual(
+            self._run_hook({"conversationId": cid, "invocationNum": 0, "transcriptPath": str(tp)}),
+            {},
+        )
+        self.assertEqual(swarmer.read_json(self._coord_file(cid)), coord_before_proj_off)
+
+        # Re-enabling by removing project override triggers the deferred compaction recovery
+        proj_cfg_file.unlink()
+        self.assertIn(
+            "injectSteps",
+            self._run_hook({"conversationId": cid, "invocationNum": 0, "transcriptPath": str(tp)}),
+        )
+
+    def test_cli_commands_register_coordinator_and_preserve_watermark(self) -> None:
+        # Empty conversation id and child sessions are ignored without creating coordinators/
+        self.assertIsNone(swarmer_common.register_coordinator_session("   ", "proj-hook", str(self.workspace)))
+        swarmer.atomic_write_json(
+            self.state_dir / "by_conv" / "child-reg-skip.json",
+            {"task_id": "t-skip", "task_dir": str(self.state_dir / "tasks" / "t-skip")},
+        )
+        self.assertIsNone(
+            swarmer_common.register_coordinator_session("child-reg-skip", "proj-hook", str(self.workspace))
+        )
+        self.assertFalse((self.state_dir / "coordinators").exists())
+
+        # Re-registration strictly preserves checkpoint watermark, created_at, and last_injected_at
+        tp_reg = _write_transcript(
+            self.app_data,
+            "coord-preserve",
+            [{"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 5}],
+        )
+        first = swarmer_common.register_coordinator_session(
+            "coord-preserve", "proj-a", "/tmp/a", project_id="pa", transcript_path=tp_reg
+        )
+        assert first is not None
+        first["last_injected_at"] = "2027-01-01T01:02:03Z"
+        swarmer.atomic_write_json(self._coord_file("coord-preserve"), first)
+        _write_transcript(
+            self.app_data,
+            "coord-preserve",
+            [
+                {"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 5},
+                {"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 20},
+            ],
+        )
+        updated = swarmer_common.register_coordinator_session(
+            "coord-preserve", "proj-b", str(self.workspace), project_id="pb", transcript_path=tp_reg
+        )
+        assert updated is not None
+        self.assertEqual(updated["project_key"], "proj-b")
+        self.assertEqual(updated["project_id"], "pb")
+        self.assertEqual(updated["cwd"], str(self.workspace))
+        self.assertEqual(updated["last_checkpoint_count"], 1)
+        self.assertEqual(updated["last_checkpoint_step"], 5)
+        self.assertEqual(updated["created_at"], first["created_at"])
+        self.assertEqual(updated["last_injected_at"], "2027-01-01T01:02:03Z")
+
+        # Helper to assert a CLI invocation registers a fresh coordinator conversation id
+        def assert_registers(cid: str, fn) -> None:
+            cf = self._coord_file(cid)
+            self.assertFalse(cf.exists())
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": cid}):
+                fn()
+            self.assertTrue(cf.exists(), msg=f"{cid} was not registered")
+            rec = swarmer.read_json(cf)
+            self.assertEqual(rec["conversation_id"], cid)
+            self.assertEqual(rec["project_key"], "proj-hook")
+
+        # 1. spawn
+        def do_spawn() -> None:
+            with mock.patch.object(
+                swarmer, "conversation_rpc", return_value={"conversation": {"id": "c-reg-spawn"}}
+            ):
+                rc, _, err = _run_cli(
+                    ["spawn", "--title", "Reg spawn", "--cwd", str(self.workspace), "--brief", "check"]
+                )
+            self.assertEqual(rc, 0, msg=err)
+
+        assert_registers("coord-cmd-spawn", do_spawn)
+
+        # 2. bootstrap
+        def do_bootstrap() -> None:
+            rc, _, err = _run_cli(["bootstrap", "--cwd", str(self.workspace)])
+            self.assertEqual(rc, 0, msg=err)
+
+        assert_registers("coord-cmd-bootstrap", do_bootstrap)
+
+        # 3. status
+        def do_status() -> None:
+            with mock.patch.object(
+                swarmer,
+                "conversation_rpc",
+                return_value={"state": {"runState": "RUN_STATE_RUNNING"}, "conversations": []},
+            ):
+                rc, _, err = _run_cli(["status", "--cwd", str(self.workspace)])
+            self.assertEqual(rc, 0, msg=err)
+
+        assert_registers("coord-cmd-status", do_status)
+
+        # 4. memory
+        def do_memory() -> None:
+            rc, _, err = _run_cli(["memory", "show", "--cwd", str(self.workspace)])
+            self.assertEqual(rc, 0, msg=err)
+
+        assert_registers("coord-cmd-memory", do_memory)
+
+        # 5. wait
+        t_wait = self._create_task("t-reg-wait", "c-reg-wait")
+        swarmer.atomic_write_json(t_wait / "DONE.json", {"status": "ok", "summary": "done"})
+
+        def do_wait() -> None:
+            rc, _, err = _run_cli(["wait", "t-reg-wait", "--poll", "1"])
+            self.assertEqual(rc, 0, msg=err)
+
+        assert_registers("coord-cmd-wait", do_wait)
+
+        # 6. merge
+        repo = self.workspace
+        _init_git_repo(repo)
+        wt_merge = self.root / "wt_reg_merge"
+        _git(repo, "worktree", "add", "-b", "swarmer/reg-merge", str(wt_merge))
+        (wt_merge / "m.txt").write_text("merged\n", encoding="utf-8")
+        _git(wt_merge, "add", "m.txt")
+        _git(wt_merge, "commit", "-m", "add m.txt")
+        t_merge = self._create_task(
+            "t-reg-merge",
+            "c-reg-merge",
+            extra_meta={
+                "git_repo_root": str(repo),
+                "worktree_path": str(wt_merge),
+                "worktree_branch": "swarmer/reg-merge",
+                "base_sha": _git(repo, "rev-parse", "HEAD"),
+            },
+        )
+        swarmer.atomic_write_json(t_merge / "DONE.json", {"status": "ok", "summary": "merge me"})
+
+        def do_merge() -> None:
+            rc, _, err = _run_cli(["merge", "t-reg-merge"])
+            self.assertEqual(rc, 0, msg=err)
+
+        assert_registers("coord-cmd-merge", do_merge)
+
+        # 7. cancel
+        self._create_task("t-reg-cancel", "c-reg-cancel")
+
+        def do_cancel() -> None:
+            def fake_rpc(method: str, body: dict) -> dict:
+                if method == "ListConversations":
+                    return {"conversations": []}
+                if method == "GetConversation":
+                    return {"state": {"runState": "RUN_STATE_IDLE"}}
+                return {}
+
+            with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc):
+                rc, _, err = _run_cli(["cancel", "t-reg-cancel", "--reason", "test"])
+            self.assertEqual(rc, 0, msg=err)
+
+        assert_registers("coord-cmd-cancel", do_cancel)
+
+        # 8. stats
+        def do_stats() -> None:
+            rc, _, err = _run_cli(["stats", "--cwd", str(self.workspace)])
+            self.assertEqual(rc, 0, msg=err)
+
+        assert_registers("coord-cmd-stats", do_stats)
+
+    def test_fail_open_executable_hooks_and_doctor(self) -> None:
+        hook_path = SCRIPTS_DIR / "post_compact_hook.py"
+        self.assertTrue(os.access(hook_path, os.X_OK), msg="post_compact_hook.py must be executable")
+
+        # Direct executable invocation: malformed JSON stdin -> {} exit 0, zero stderr
+        for bad_stdin in ("{bad json", "", "[1, 2]", "null", "123"):
+            self.assertEqual(self._run_hook(bad_stdin, direct_exec=True), {})
+
+        # Direct executable invocation: valid compaction -> clean JSON-only stdout, zero stderr
+        cid = "coord-exec-1"
+        tp = _write_transcript(
+            self.app_data,
+            cid,
+            [{"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 2}],
+        )
+        swarmer_common.register_coordinator_session(
+            cid,
+            "proj-hook",
+            str(self.workspace),
+            project_id="proj-hook",
+            transcript_path=self.root / "empty.jsonl",
+        )
+        exec_res = self._run_hook(
+            {"conversationId": cid, "invocationNum": 0, "transcriptPath": str(tp)},
+            direct_exec=True,
+        )
+        self.assertEqual(set(exec_res.keys()), {"injectSteps"})
+
+        # Missing transcript -> {} exit 0, zero stderr
+        cid_miss = "coord-miss-tr"
+        swarmer_common.register_coordinator_session(
+            cid_miss,
+            "proj-hook",
+            str(self.workspace),
+            project_id="proj-hook",
+            transcript_path=self.root / "absent.jsonl",
+        )
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "conversationId": cid_miss,
+                    "invocationNum": 0,
+                    "transcriptPath": str(self.root / "still-absent.jsonl"),
+                },
+                direct_exec=True,
+            ),
+            {},
+        )
+
+        # Malformed .swarmer.json fails open (no crash, exit 0, zero stderr)
+        (self.workspace / ".swarmer.json").write_text("{not valid json", encoding="utf-8")
+        self.assertEqual(
+            self._run_hook(
+                {
+                    "conversationId": cid_miss,
+                    "invocationNum": 0,
+                    "transcriptPath": str(self.root / "still-absent.jsonl"),
+                },
+                direct_exec=True,
+            ),
+            {},
+        )
+        # With user config false + malformed .swarmer.json + new checkpoint -> fails open to {}
+        rc_cf, _, _ = _run_cli(["config", "set", "auto_bootstrap_after_compact", "false"])
+        self.assertEqual(rc_cf, 0)
+        tp_mal = _write_transcript(
+            self.app_data,
+            cid_miss,
+            [{"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 3}],
+        )
+        self.assertEqual(
+            self._run_hook(
+                {"conversationId": cid_miss, "invocationNum": 0, "transcriptPath": str(tp_mal)},
+                direct_exec=True,
+            ),
+            {},
+        )
+
+        # hooks.json contains both Stop and PreInvocation hooks and doctor plugin_files passes
+        repo_root = Path(__file__).resolve().parent.parent
+        hooks = json.loads((repo_root / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("swarmer-child-completion-guard", hooks)
+        self.assertIn("swarmer-post-compact-bootstrap", hooks)
+        self.assertTrue(hooks["swarmer-child-completion-guard"]["enabled"])
+        self.assertTrue(hooks["swarmer-post-compact-bootstrap"]["enabled"])
+        self.assertIn("Stop", hooks["swarmer-child-completion-guard"])
+        self.assertIn("PreInvocation", hooks["swarmer-post-compact-bootstrap"])
+
+        clean_env = {
+            k: v for k, v in os.environ.items() if k not in ("ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN")
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with mock.patch("swarmer_ops.shutil.which", side_effect=lambda name: None if name == "agy" else "/usr/bin/git"):
+                doc = swarmer.run_doctor(repo_root, cwd=self.workspace)
+        checks = {c["name"]: c for c in doc["checks"]}
+        self.assertEqual(checks["plugin_files"]["status"], "ok")
 
 
 if __name__ == "__main__":

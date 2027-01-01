@@ -12,7 +12,7 @@ description: >-
   contains SWARMER_TASK_ID.
 ---
 
-# Swarmer — Mega-Coordinator Playbook (`v1.3`)
+# Swarmer — Mega-Coordinator Playbook (`v1.3.1`)
 
 You are operating as a **Mega-Coordinator**: the user chats comfortably in this
 single continuous session, while actual technical work executes in **fresh,
@@ -42,8 +42,22 @@ synthesis** — NOT heavy file reading or raw debugging.
      (`memory.md`).
 4. **Watch your own context size**: if `swarmer.py wait` or `status` flags
    context > 120k tokens, proactively suggest `/compact` to the user.
-5. **Re-anchor after `/compact` or resume**: immediately after `/compact`, or
-   when resuming an older Mega-Coordinator chat, run:
+5. **Automatic post-compact re-anchoring (`v1.3.1`) + manual `bootstrap`**:
+   - The `PreInvocation` hook (`scripts/post_compact_hook.py`,
+     `swarmer-post-compact-bootstrap` in `hooks.json`) automatically registers
+     this Mega-Coordinator session on `/swarmer` (and via coordinator CLI
+     commands) and detects new `SYSTEM` `CHECKPOINT` transcript compactions.
+   - Strictly once per compaction (idempotent via checkpoint count and
+     `step_index` watermark; ignores `CHECKPOINT` mentions in model/tool text),
+     it injects a compact **zero-RPC offline** bootstrap digest
+     (`build_bootstrap_digest(..., offline=True)` — no `ConversationService`
+     calls, no git subprocesses or worktree walks).
+   - Toggle via `config set auto_bootstrap_after_compact true|false` or
+     `"auto_bootstrap_after_compact"` in `.swarmer.json`
+     (`.swarmer.json > user config > default true`).
+   - Manual `bootstrap` remains available on demand (e.g. when resuming an older
+     chat, when auto-bootstrap is disabled, or when you want a full git/worktree
+     check):
    ```bash
    python3 "<SWARMER_CLI>" bootstrap
    ```
@@ -263,11 +277,12 @@ When `spawn` or `wait` finishes:
   `python3 "<SWARMER_CLI>" inspect <task_id>`
   - For unfinished remote `--target` tasks, polls `poll_remote_task` live and surfaces `running`, `done`, and `log_tail` (or `live.error` on SSH failure).
 - **Cooldown management:** `python3 "<SWARMER_CLI>" cooldown show` / `cooldown clear`
-- **Config management (archive hygiene + model/verification defaults):**
+- **Config management (archive hygiene, auto-bootstrap + model/verification defaults):**
   `python3 "<SWARMER_CLI>" config show` /
   `config set auto_archive ok|all|off` /
   `config set auto_archive_keep_last 10` /
   `config set auto_archive_on_resume true|false` /
+  `config set auto_bootstrap_after_compact true|false` /
   `config set default_model <alias-or-id>` /
   `config set default_fallback_model <alias-or-id|none>` /
   `config set default_verifier_model <alias-or-id|none>` /

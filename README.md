@@ -1,4 +1,4 @@
-# Swarmer — Mega-Coordinator Plugin for Google Antigravity (`v1.3.0`)
+# Swarmer — Mega-Coordinator Plugin for Google Antigravity (`v1.3.1`)
 
 **Swarmer** позволяет общаться с Antigravity в **одной удобной сессии (Мега-координаторе)**, не жертвуя качеством ответов из-за переполнения контекста.
 
@@ -67,6 +67,13 @@
     - Агрегирует счётчики задач, процент успеха, разбивки по `mode`/`model`/`target`/`error_class`, задержки (`avg`/`median`/`max`), токены, `compactions` и `max_peak_context_tokens`.
     - Общая метрика `worktree_hygiene` (`uncleaned_count`, `uncleaned_mb`, `warning` при `>= 3` неубранных worktree или `>= 500 MB`) отображается в `status`, `stats`, `doctor` и `bootstrap`.
 
+### Автовосстановление после компакции (`v1.3.1`)
+16. **Автоматический `PreInvocation` bootstrap Мега-координатора (`scripts/post_compact_hook.py`)**:
+    - Хук `swarmer-post-compact-bootstrap` в `hooks.json` автоматически регистрирует чат координатора при вызове `/swarmer` (а также из CLI-команд `spawn`, `resume`, `bootstrap`, `status`, `memory`, `wait`, `merge`, `cancel`, `stats` при наличии `ANTIGRAVITY_CONVERSATION_ID`). Для обычных и дочерних сессий работает как O(1) no-op без создания файлов и каталогов.
+    - **Идемпотентность по `SYSTEM` `CHECKPOINT`**: потоково сканирует транскрипт на новые события с `type == "CHECKPOINT"` и `source == "SYSTEM"` (не срабатывает на упоминания `CHECKPOINT` в тексте модели/инструментов), сравнивает счётчик и `step_index` с водяным знаком сессии, атомарно сохраняет новый водяной знак до вывода и инжектирует дайджест строго **один раз** на каждую компакцию (включая повторные).
+    - **Zero-RPC offline bootstrap**: строит дайджест через `build_bootstrap_digest(..., offline=True)` без вызовов `ConversationService`, без `git`-подпроцессов и без рекурсивного обхода worktree; при любой ошибке или невалидном входе безопасно завершается с `{}` и кодом `0`.
+    - **Управление**: `config set auto_bootstrap_after_compact true|false` (по умолчанию `true`) или ключ `"auto_bootstrap_after_compact"` в `.swarmer.json` (приоритет: `.swarmer.json > user config > default`). Ручная команда `swarmer.py bootstrap` остаётся доступной.
+
 ---
 
 ## CI (GitHub Actions)
@@ -88,6 +95,7 @@ Workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) запускае
   "auto_archive": "ok",
   "auto_archive_on_resume": true,
   "auto_archive_keep_last": 10,
+  "auto_bootstrap_after_compact": true,
   "default_model": "gemini-helium-xhigh",
   "default_fallback_model": "gemini-4-neon-xhigh",
   "default_verifier_model": "",
@@ -172,6 +180,7 @@ python3 scripts/swarmer.py cooldown show
 python3 scripts/swarmer.py config show
 python3 scripts/swarmer.py config set auto_archive ok         # ok | all | off
 python3 scripts/swarmer.py config set auto_archive_keep_last 10
+python3 scripts/swarmer.py config set auto_bootstrap_after_compact true # true | false (переопределяется в .swarmer.json)
 python3 scripts/swarmer.py config set default_model gemini-helium-xhigh
 python3 scripts/swarmer.py config set default_fallback_model none
 python3 scripts/swarmer.py config set default_verifier_model neon-xhigh
@@ -188,8 +197,8 @@ python3 scripts/swarmer.py archive --all --all-projects
 ```text
 swarmer/
 ├── .github/workflows/ci.yml # CI: py_compile, AST stdlib-only audit, unittest, doctor (Python 3.10 & 3.12)
-├── plugin.json              # Манифест плагина v1.3.0
-├── hooks.json
+├── plugin.json              # Манифест плагина v1.3.1
+├── hooks.json               # Хуки жизненного цикла (Stop + PreInvocation)
 ├── assets/logo.svg
 ├── scripts/
 │   ├── swarmer.py           # CLI оркестрации (spawn, wait, cancel, merge, complete, resume, cleanup, bootstrap, init, doctor, stats, status, targets, models, inspect, config, memory, cooldown, archive)
@@ -197,6 +206,7 @@ swarmer/
 │   ├── swarmer_git.py       # Nested git repo, worktree/cleanup хуки, гигиена worktree, pre-flight ресурсов, complete_gate_cmd, pulse.md
 │   ├── swarmer_ops.py       # Реализация bootstrap, init, doctor и stats
 │   ├── swarmer_remote.py    # SSH-проверка таргетов/дрифта, targets sync, pull_artifacts, удалённая git-аттестация и запуск через `agy -p --server`
+│   ├── post_compact_hook.py # PreInvocation-хук автовосстановления Мега-координатора после компакции (offline, zero-RPC)
 │   └── stop_guard.py        # Stop-хук безопасности и классификации сбоев для дочерних сессий
 ├── skills/
 │   ├── swarmer/SKILL.md         # Скилл Мега-координатора (/swarmer)

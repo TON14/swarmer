@@ -104,13 +104,19 @@ def _task_matches_project(
     return False
 
 
-def _worktree_merge_status(meta: dict[str, Any]) -> tuple[bool | None, int, bool]:
+def _worktree_merge_status(
+    meta: dict[str, Any],
+    *,
+    offline: bool = False,
+) -> tuple[bool | None, int, bool]:
     """Return `(worktree_merged, unmerged_commits, branch_exists)` safely and cheaply."""
     branch = str(meta.get("worktree_branch") or "").strip()
     if not branch:
         return None, 0, False
     if meta.get("merged_at"):
         return True, 0, False
+    if offline:
+        return None, 0, False
     repo_str = str(meta.get("git_repo_root") or "").strip()
     if not repo_str:
         return None, 0, False
@@ -207,6 +213,8 @@ def _build_bootstrap_markdown(digest: dict[str, Any], limit: int) -> str:
     hyg = digest["worktree_hygiene"]
     if hyg.get("warning"):
         lines.append(f"## Worktree Hygiene: WARN — {hyg['warning']}")
+    elif digest.get("offline"):
+        lines.append(f"## Worktree Hygiene: {hyg['uncleaned_count']} uncleaned (offline)")
     else:
         lines.append(
             f"## Worktree Hygiene: {hyg['uncleaned_count']} uncleaned ({hyg['uncleaned_mb']:.2f} MB)"
@@ -220,6 +228,7 @@ def build_bootstrap_digest(
     project_id: str | None = None,
     limit: int = 5,
     as_json: bool = False,
+    offline: bool = False,
 ) -> dict[str, Any]:
     """Build a compact post-`/compact` bootstrap digest for a Swarmer Mega-Coordinator.
 
@@ -275,7 +284,10 @@ def build_bootstrap_digest(
     def _serialize_task(created_ts: float, tdir: Path, meta: dict[str, Any], status: str) -> dict[str, Any]:
         exec_target = str(meta.get("execution_target") or "local")
         cid = str(meta.get("conversation_id") or "")
-        wt_merged, wt_unmerged_commits, branch_exists = _worktree_merge_status(meta)
+        wt_merged, wt_unmerged_commits, branch_exists = _worktree_merge_status(
+            meta,
+            offline=bool(offline),
+        )
         return {
             "task_id": str(meta.get("task_id") or tdir.name),
             "title": str(meta.get("title") or tdir.name),
@@ -311,8 +323,23 @@ def build_bootstrap_digest(
         "auto_archive_keep_last": pol["auto_archive_keep_last"],
     }
 
-    hygiene = collect_worktree_hygiene(project_id=project_id, cwd=repo_root)
+    if offline:
+        uncleaned_paths: set[str] = set()
+        for _, _, meta, _ in finished_raw:
+            wt_raw = str(meta.get("worktree_path") or "").strip()
+            if not wt_raw or meta.get("worktree_cleaned_at"):
+                continue
+            uncleaned_paths.add(os.path.normpath(wt_raw))
+        hygiene = {
+            "uncleaned_count": len(uncleaned_paths),
+            "uncleaned_mb": 0.0,
+            "warning": None,
+            "worktrees": [],
+        }
+    else:
+        hygiene = collect_worktree_hygiene(project_id=project_id, cwd=repo_root)
     digest: dict[str, Any] = {
+        "offline": bool(offline),
         "project_key": pkey,
         "cwd": str(repo_root),
         "project_config_file": str(cfg_dir / ".swarmer.json") if cfg_dir else None,

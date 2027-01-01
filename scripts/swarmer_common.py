@@ -27,6 +27,7 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
     "auto_archive": "ok",
     "auto_archive_on_resume": True,
     "auto_archive_keep_last": 10,
+    "auto_bootstrap_after_compact": True,
     "default_model": DEFAULT_MODEL,
     "default_fallback_model": CROSS_VERIFIER_MODEL,
     "default_verifier_model": "",
@@ -150,6 +151,12 @@ def by_conv_dir() -> Path:
 
 def cooldowns_dir() -> Path:
     d = state_root() / "cooldowns"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def coordinators_dir() -> Path:
+    d = state_root() / "coordinators"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -371,6 +378,30 @@ def resolve_archive_policy(
     }
 
 
+def resolve_auto_bootstrap_policy(
+    project_cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve effective post-compact auto-bootstrap setting with precedence:
+    `.swarmer.json` (`project_cfg`) > user `config.json` > `DEFAULT_USER_CONFIG`.
+    """
+    pcfg = project_cfg if isinstance(project_cfg, dict) else {}
+    ucfg = load_user_config()
+
+    enabled = bool(DEFAULT_USER_CONFIG["auto_bootstrap_after_compact"])
+    src = "default"
+    if "auto_bootstrap_after_compact" in ucfg and ucfg["auto_bootstrap_after_compact"] is not None:
+        enabled = _parse_bool(ucfg["auto_bootstrap_after_compact"], enabled)
+        src = "user_config"
+    if "auto_bootstrap_after_compact" in pcfg and pcfg["auto_bootstrap_after_compact"] is not None:
+        enabled = _parse_bool(pcfg["auto_bootstrap_after_compact"], enabled)
+        src = "project_config"
+
+    return {
+        "auto_bootstrap_after_compact": enabled,
+        "source": src,
+    }
+
+
 def should_auto_archive(policy_mode: str, status: str) -> bool:
     m = (policy_mode or "off").strip().lower()
     if m == "all":
@@ -475,6 +506,97 @@ def transcript_path_for(conversation_id: str) -> Path:
         / "logs"
         / "transcript.jsonl"
     )
+
+
+def scan_transcript_checkpoints(transcript_path: Path) -> tuple[int, int]:
+    """Fast streaming scan returning `(checkpoint_count, last_checkpoint_step_index)`.
+
+    Counts only JSON objects with `type == "CHECKPOINT"` and `source == "SYSTEM"`
+    (defaulting missing `source` to `"SYSTEM"`). Returns `(0, -1)` if missing,
+    empty, unreadable, or when no matching checkpoints exist.
+    """
+    count = 0
+    last_step = -1
+    try:
+        with transcript_path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "CHECKPOINT" not in line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                if ev.get("type") != "CHECKPOINT" or ev.get("source", "SYSTEM") != "SYSTEM":
+                    continue
+                count += 1
+                raw_step = ev.get("step_index")
+                if isinstance(raw_step, int) and not isinstance(raw_step, bool) and raw_step >= 0:
+                    if raw_step > last_step:
+                        last_step = raw_step
+    except OSError:
+        return (0, -1)
+    return (count, last_step)
+
+
+def register_coordinator_session(
+    conversation_id: str,
+    project_key: str,
+    cwd: str,
+    project_id: str = "",
+    transcript_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Register or refresh a Swarmer Mega-Coordinator session record.
+
+    Refuses empty conversation IDs and known Swarmer child sessions (those with
+    an entry in `by_conv/`), without creating `coordinators/` on rejection.
+    """
+    cid = (conversation_id or "").strip()
+    if not cid or (state_root() / "by_conv" / f"{cid}.json").exists():
+        return None
+    path = coordinators_dir() / f"{cid}.json"
+    existing = read_json(path)
+    ts = now_iso()
+    if isinstance(existing, dict):
+        raw_count = existing.get("last_checkpoint_count")
+        last_count = (
+            raw_count if isinstance(raw_count, int) and not isinstance(raw_count, bool) else 0
+        )
+        raw_step = existing.get("last_checkpoint_step")
+        last_step = (
+            raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else -1
+        )
+        payload = dict(existing)
+        payload["schema_version"] = existing.get("schema_version", SCHEMA_VERSION)
+        payload["conversation_id"] = cid
+        payload["project_key"] = project_key
+        payload["project_id"] = project_id
+        payload["cwd"] = cwd
+        payload["last_checkpoint_count"] = last_count
+        payload["last_checkpoint_step"] = last_step
+        payload["created_at"] = existing.get("created_at") if existing.get("created_at") is not None else ts
+        payload["updated_at"] = ts
+        payload["last_injected_at"] = existing.get("last_injected_at")
+        atomic_write_json(path, payload)
+        return payload
+
+    tp = transcript_path if transcript_path is not None else transcript_path_for(cid)
+    cp_count, last_step = scan_transcript_checkpoints(tp)
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "conversation_id": cid,
+        "project_key": project_key,
+        "project_id": project_id,
+        "cwd": cwd,
+        "last_checkpoint_count": cp_count,
+        "last_checkpoint_step": last_step,
+        "created_at": ts,
+        "updated_at": ts,
+        "last_injected_at": None,
+    }
+    atomic_write_json(path, payload)
+    return payload
 
 
 def summarize_transcript(conversation_id: str, explicit_path: Path | None = None) -> dict[str, Any]:

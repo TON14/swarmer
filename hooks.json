@@ -8,5 +8,15 @@
         "timeout": 15
       }
     ]
+  },
+  "swarmer-post-compact-bootstrap": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/post_compact_hook.py",
+        "timeout": 10
+      }
+    ]
   }
 }

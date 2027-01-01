@@ -71,7 +71,9 @@ from swarmer_common import (  # noqa: E402
     read_invariants,
     read_json,
     record_model_cooldown,
+    register_coordinator_session,
     resolve_archive_policy,
+    resolve_auto_bootstrap_policy,
     resolve_model,
     resolve_model_defaults,
     save_user_config,
@@ -120,6 +122,16 @@ from swarmer_remote import (  # noqa: E402
 
 def live_conversation_snapshot(conversation_id: str) -> dict[str, Any]:
     return _live_snapshot_impl(conversation_id, rpc_fn=conversation_rpc)
+
+
+def _maybe_register_coordinator(pkey: str, cwd: str, project_id: str = "") -> None:
+    cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if not cid or not pkey:
+        return
+    try:
+        register_coordinator_session(cid, pkey, cwd, project_id=project_id)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def safe_archive_task(
@@ -504,6 +516,7 @@ def _execute_spawn(
     cfg, cfg_dir = load_project_config(repo_root)
     proj_id = (project_id_override or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
     pkey = project_key(proj_id, str(repo_root))
+    _maybe_register_coordinator(pkey, str(repo_root), proj_id)
     archive_policy = resolve_archive_policy(cfg, cli_auto_archive=auto_archive_override)
     # Opportunistically sweep any previously completed pending-archive tasks that are now idle
     try:
@@ -1793,6 +1806,13 @@ def cmd_wait(args: argparse.Namespace) -> int:
             return 2
         loaded.append((tid, tdir, meta))
 
+    first_meta = loaded[0][2]
+    _maybe_register_coordinator(
+        str(first_meta.get("project_key") or ""),
+        str(first_meta.get("cwd") or os.getcwd()),
+        str(first_meta.get("project_id") or ""),
+    )
+
     # Single-task path: 100% backward-compatible behavior & output
     if len(loaded) == 1:
         tid, tdir, meta = loaded[0]
@@ -2053,6 +2073,11 @@ def cmd_cancel(args: argparse.Namespace) -> int:
             )
             return 7
         workspace_root = Path(meta.get("cwd") or os.getcwd()).resolve()
+        _maybe_register_coordinator(
+            str(meta.get("project_key") or project_key(meta.get("project_id"), str(workspace_root))),
+            str(workspace_root),
+            str(meta.get("project_id") or ""),
+        )
         cfg, _ = load_project_config(workspace_root)
         target_cfg = get_target_config(cfg, exec_target)
         rres = cancel_remote_task(meta, target_cfg, reason=reason)
@@ -2182,6 +2207,13 @@ def cmd_cancel(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+
+    cancel_cwd = Path(meta.get("cwd") or os.getcwd()).resolve()
+    _maybe_register_coordinator(
+        str(meta.get("project_key") or project_key(meta.get("project_id"), str(cancel_cwd))),
+        str(cancel_cwd),
+        str(meta.get("project_id") or ""),
+    )
 
     targets: list[str] = [
         str(w["id"])
@@ -2338,6 +2370,11 @@ def cmd_merge(args: argparse.Namespace) -> int:
         return 7
 
     workspace_root = Path(meta.get("cwd") or meta.get("git_repo_root") or os.getcwd()).resolve()
+    _maybe_register_coordinator(
+        str(meta.get("project_key") or project_key(meta.get("project_id"), str(workspace_root))),
+        str(workspace_root),
+        str(meta.get("project_id") or ""),
+    )
     cfg, _ = load_project_config(workspace_root)
     res = merge_worktree(
         meta,
@@ -2463,7 +2500,9 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     repo_root = Path(args.cwd or os.getcwd()).resolve()
     cfg, _ = load_project_config(repo_root)
-    pkey = project_key(args.project_id, str(repo_root))
+    proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+    pkey = project_key(proj_id, str(repo_root))
+    _maybe_register_coordinator(pkey, str(repo_root), proj_id)
     archive_policy = resolve_archive_policy(cfg)
     try:
         sweep_pending_archives(pkey, cfg)
@@ -2661,6 +2700,12 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         limit=args.limit,
         as_json=bool(args.json),
     )
+    proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+    _maybe_register_coordinator(
+        str(digest.get("project_key") or ""),
+        str(digest.get("cwd") or ""),
+        proj_id,
+    )
     if args.json:
         print(json.dumps(digest, indent=2, ensure_ascii=False))
     else:
@@ -2695,6 +2740,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
+    repo_root = Path(args.cwd or os.getcwd()).resolve()
+    proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+    pkey = project_key(proj_id, str(repo_root))
+    _maybe_register_coordinator(pkey, str(repo_root), proj_id)
     result = compute_stats(
         cwd=args.cwd,
         project_id=args.project_id,
@@ -2706,7 +2755,10 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
 
 def cmd_memory(args: argparse.Namespace) -> int:
-    pkey = project_key(args.project_id, args.cwd)
+    repo_root = Path(args.cwd or os.getcwd()).resolve()
+    proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+    pkey = project_key(proj_id, str(repo_root))
+    _maybe_register_coordinator(pkey, str(repo_root), proj_id)
     mpath = memory_path(pkey)
     ipath = invariants_path(pkey)
     if args.mem_action == "show":
@@ -2784,6 +2836,7 @@ def cmd_config(args: argparse.Namespace) -> int:
     if args.cfg_action == "show":
         pol = resolve_archive_policy(cfg)
         mdef = resolve_model_defaults(cfg)
+        bpol = resolve_auto_bootstrap_policy(cfg)
         print(
             json.dumps(
                 {
@@ -2793,6 +2846,7 @@ def cmd_config(args: argparse.Namespace) -> int:
                         "auto_archive": pol["auto_archive"],
                         "auto_archive_on_resume": pol["auto_archive_on_resume"],
                         "auto_archive_keep_last": pol["auto_archive_keep_last"],
+                        "auto_bootstrap_after_compact": bpol["auto_bootstrap_after_compact"],
                         "default_model": mdef["model"],
                         "default_fallback_model": mdef["fallback_model"],
                         "default_verifier_model": mdef["raw_verifier_model"],
@@ -2801,6 +2855,7 @@ def cmd_config(args: argparse.Namespace) -> int:
                     },
                     "sources": {
                         **pol["sources"],
+                        "auto_bootstrap_after_compact": bpol["source"],
                         "default_model": mdef["sources"]["model"],
                         "default_fallback_model": mdef["sources"]["fallback_model"],
                         "default_verifier_model": mdef["sources"]["verifier_model"],
@@ -2845,6 +2900,18 @@ def cmd_config(args: argparse.Namespace) -> int:
                 print("Error: auto_archive_keep_last must be a non-negative integer.", file=sys.stderr)
                 return 2
             ucfg["auto_archive_keep_last"] = int(raw_val)
+        elif key == "auto_bootstrap_after_compact":
+            low = raw_val.lower()
+            if low in {"true", "1", "yes", "on"}:
+                ucfg["auto_bootstrap_after_compact"] = True
+            elif low in {"false", "0", "no", "off"}:
+                ucfg["auto_bootstrap_after_compact"] = False
+            else:
+                print(
+                    "Error: auto_bootstrap_after_compact must be a boolean (true/false/1/0/yes/no/on/off).",
+                    file=sys.stderr,
+                )
+                return 2
         elif key == "default_model":
             if not raw_val:
                 print("Error: default_model cannot be empty.", file=sys.stderr)
@@ -2867,7 +2934,8 @@ def cmd_config(args: argparse.Namespace) -> int:
         else:
             print(
                 "Error: unknown config key. Supported keys: auto_archive, auto_archive_on_resume, "
-                "auto_archive_keep_last, default_model, default_fallback_model, default_verifier_model, default_cross_verify.",
+                "auto_archive_keep_last, auto_bootstrap_after_compact, default_model, "
+                "default_fallback_model, default_verifier_model, default_cross_verify.",
                 file=sys.stderr,
             )
             return 2
