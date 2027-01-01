@@ -1,14 +1,15 @@
 {
   "name": "swarmer",
   "displayName": "Swarmer — Mega-Coordinator",
-  "description": "Keep one clean Mega-Coordinator chat while delegating work to fresh Gemini Helium (XHigh) subagents and isolated Swarm sessions with a native MCP App Dashboard (Swarmer Mission Control), SHA-bound attestation, task chains / DAG pipelines, chain templates, budget guardrails, stall watchdogs, cancel, safe merge, multi-wait, 429 recovery, safe auto-archiving, remote sync/pull parity, bootstrap, init, doctor, and stats.",
+  "description": "Keep one clean Mega-Coordinator chat while delegating work to fresh subagents and isolated Swarm sessions. Ships with the native Swarmer Mission Control MCP App dashboard, DAG chain templates, budget guardrails, stall watchdogs, SHA-bound attestation, safe merge, remote SSH targets, and post-compact auto-recovery.",
   "version": "1.6.0",
+  "author": "TON14",
   "homepage": "https://github.com/TON14/swarmer",
   "repository": "https://github.com/TON14/swarmer",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "/swarmer Включи режим мега-координатора и помоги спланировать и реализовать задачу через свежие Swarm-сессии",
-    "/swarmer Проверь статус активных задач, воркеров, cooldown и здоровье удалённых таргетов",
-    "/swarmer Разбей крупную фичу на независимые треки и запусти свежую Swarm-сессию на Gemini Helium (XHigh) с кросс-модельным верификатором"
+    "/swarmer Enable Mega-Coordinator mode and break down a feature into an isolated Swarm session",
+    "/swarmer Run a fanout-integrate DAG pipeline template with budget guardrails",
+    "/swarmer Open the Swarmer Mission Control dashboard and inspect active tasks, stats, and health"
   ]
 }

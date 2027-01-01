@@ -73,7 +73,7 @@ def _write_transcript(app_data: Path, cid: str, events: list[dict]) -> Path:
 class TestSwarmerV11(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.state_dir = self.root / "state"
         self.app_data = self.root / "appdata"
         self.workspace = self.root / "ws"
@@ -430,7 +430,7 @@ class TestSwarmerV11(unittest.TestCase):
             self.assertEqual(rc_f, 0)
             info = json.loads(out_f)
             tid = info["task_id"]
-            self.assertTrue(info["worktree_path"].startswith(str(custom_wt_base)))
+            self.assertTrue(Path(info["worktree_path"]).resolve().is_relative_to(custom_wt_base.resolve()))
 
         # Mark done and invoke custom cleanup hook
         swarmer.atomic_write_json(self.state_dir / "tasks" / tid / "DONE.json", {"status": "ok"})
@@ -633,7 +633,7 @@ class TestSwarmerV11(unittest.TestCase):
 
         fake_probe_raw = {
             "hostname": "cloud-1.internal",
-            "remote_cwd": "/home/u/proj",
+            "remote_cwd": "/srv/proj",
             "cwd_exists": True,
             "metrics": {
                 "cpu_count": 8,
@@ -715,7 +715,7 @@ class TestSwarmerV11(unittest.TestCase):
             if "remote_hashes" in script:
                 return fake_probe_raw
             if "wrapper_code" in payload:
-                return {"pid": 4242, "remote_task_dir": "/home/u/.local/state/swarmer/remote-tasks/t1"}
+                return {"pid": 4242, "remote_task_dir": "/srv/swarmer/remote-tasks/t1"}
             return {
                 "done": True,
                 "running": False,
@@ -1145,7 +1145,7 @@ class TestSwarmerV11(unittest.TestCase):
 class TestSwarmerWave1(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.state_dir = self.root / "state"
         self.app_data = self.root / "appdata"
         self.workspace = self.root / "ws"
@@ -2466,7 +2466,7 @@ class TestSwarmerWave1(unittest.TestCase):
 class TestSwarmerWave2(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.state_dir = self.root / "state"
         self.app_data = self.root / "appdata"
         self.workspace = self.root / "ws"
@@ -3325,6 +3325,12 @@ print(json.dumps({{"conversation_id": "rem-c2", "result": "ro check"}}))
         repo_root = Path(__file__).resolve().parent.parent
         plugin = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin["version"], "1.6.0")
+        self.assertEqual(plugin["author"], "TON14")
+        self.assertIsInstance(plugin["suggestedPrompts"], list)
+        self.assertEqual(len(plugin["suggestedPrompts"]), 3)
+        for prompt in plugin["suggestedPrompts"]:
+            self.assertIsInstance(prompt, str)
+            self.assertTrue(prompt.strip())
 
         ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertNotIn("\t", ci_text)
@@ -3333,15 +3339,29 @@ print(json.dumps({{"conversation_id": "rem-c2", "result": "ro check"}}))
             "push:",
             "pull_request:",
             "permissions:",
+            "contents: read",
             "jobs:",
+            "fail-fast: false",
+            "include:",
             "ubuntu-latest",
+            "macos-latest",
             "actions/checkout@v4",
             "actions/setup-python@v5",
             '"3.10"',
             '"3.12"',
+            '"3.13"',
             "python3 -m py_compile scripts/*.py tests/*.py",
+            "Static plugin bundle validation",
+            "Privacy & leak guard",
             "python3 -m unittest discover -s tests -v",
             "python3 scripts/swarmer.py doctor --cwd .",
+            "CLI, template & live MCP stdio smoke tests",
+            "template list",
+            "fanout-integrate",
+            "init --dry-run",
+            "swarmer_mcp.py",
+            "ui://swarmer/dashboard.html",
+            "text/html;profile=mcp-app",
             "stdlib_module_names",
         ):
             self.assertIn(token, ci_text)
@@ -3610,7 +3630,7 @@ print(json.dumps({{"conversation_id": "rem-nested", "result": "nested committed"
 class TestSwarmerPostCompactHook(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.state_dir = self.root / "state"
         self.app_data = self.root / "appdata"
         self.workspace = self.root / "ws"
@@ -4449,7 +4469,7 @@ class TestSwarmerPostCompactHook(unittest.TestCase):
 class TestSwarmerChains(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.state_dir = self.root / "state"
         self.app_data = self.root / "appdata"
         self.workspace = self.root / "ws"
@@ -5974,7 +5994,7 @@ class TestSwarmerChains(unittest.TestCase):
 class TestSwarmerTemplatesAndBudgets(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.state_dir = self.root / "state"
         self.app_data = self.root / "appdata"
         self.workspace = self.root / "ws"
@@ -7304,7 +7324,7 @@ class TestSwarmerMcpDashboard(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.state_dir = self.root / "state"
         self.app_data = self.root / "appdata"
         self.workspace = self.root / "ws"

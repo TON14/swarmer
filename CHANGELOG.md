@@ -1,0 +1,105 @@
+# Changelog
+
+All notable changes to **Swarmer** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.6.0] - 2027-01-01
+
+### Added
+- Native stdio MCP App server (`scripts/swarmer_mcp.py`, `swarmer-dashboard` v1.6.0) registered via `mcp_config.json` (newline-delimited JSON-RPC 2.0, stdlib only).
+- **Swarmer Mission Control** single-file self-contained dashboard bundle at `assets/dashboard.html` (297.1 KB / 304,200 bytes; enforced `< 500 KB` and zero external assets) served at `ui://swarmer/dashboard.html` (`text/html;profile=mcp-app`) with a 650 KB snapshot cap.
+- Native Antigravity UI entrypoints on `open_dashboard`: `aux_pane` (`hideFloatingComposer: true`) and `global`.
+- 8 app-only MCP tools (`visibility: ["app"]`): `app_refresh`, `app_inspect_task`, `app_run_doctor`, `app_merge_dry_run`, `app_cancel_task`, `app_cleanup_done`, `app_pin_invariant`, `app_unpin_invariant`.
+- Dashboard build workspace in `ui/` (`@modelcontextprotocol/ext-apps`, `esbuild`, `ui/build.mjs`) with 4 views (`Tasks`, `Chains (DAG)`, `Templates`, `Memory & Ops`), DAG SVG rendering, and host light/dark theming.
+- Unit test coverage for the MCP server, payload capping, security guards, and dashboard bundle.
+
+### Changed
+- Updated `plugin.json` to `1.6.0` and documented Mission Control usage in `skills/swarmer/SKILL.md`.
+- Added `ui/node_modules/` to `.gitignore`.
+
+## [1.5.0] - 2027-01-01
+
+### Added
+- Chain template engine (`scripts/swarmer_templates.py`) with precedence `project > user > builtin`, strict `{{param}}` substitution (no `str.format()` or `eval()`), and `foreach_param` / `@foreach:<param>` expansion.
+- 4 built-in templates: `research-implement`, `plan-build-verify`, `fanout-integrate`, `audit-fix-reaudit`.
+- CLI commands `template list|show|render` and `chain run --template <name> --var KEY=VALUE`.
+- Budget guardrails across `spawn`, `wait`, `chain`, and remote tasks: `--max-runtime`, `--max-tokens` (active `input + output`, excluding `cache_read_tokens`), `--max-compactions`, and `--budget-action warn|pause|cancel`.
+- Configurable budget defaults via `config set` (`default_max_runtime`, `default_max_tokens`, `default_max_compactions`, `default_budget_action`) and `.swarmer.json` `budgets`.
+
+### Changed
+- Updated `plugin.json` to `1.5.0`, `skills/swarmer/SKILL.md`, and `tests/test_swarmer.py` for templates and budget enforcement.
+
+## [1.4.0] - 2027-01-01
+
+### Added
+- Task chains and DAG pipelines (`scripts/swarmer_chain.py`): `spawn --depends-on`, `--auto-merge-deps`, `--merge-strategy default|ff-only|squash`, `--on-dep-failure cancel|run`.
+- Atomic `.launch.lock` and per-repo merge lock for safe parallel fan-in merges.
+- Automatic `## Upstream Dependency Results` brief injection for downstream steps.
+- Canonical failure propagation classes (`dependency_failed`, `dependency_merge_failed`, `chain_runner_exited`) and single retry wait on 429 cooldown (`exit 8`).
+- Declarative DAG subcommands: `chain run` (JSON file or `-` stdin, topological layers, cycle detection, `--dry-run`, `--wait`), `chain status`, `chain list`, `chain wait`, and `chain cancel`.
+- Offline visibility of `queued` tasks in `status`, `inspect`, `stats`, and `build_bootstrap_digest(offline=True)`.
+
+### Changed
+- Updated `plugin.json` to `1.4.0`, `README.md`, `skills/swarmer/SKILL.md`, and unit tests.
+
+## [1.3.1] - 2027-01-01
+
+### Added
+- Automatic post-compact recovery hook (`scripts/post_compact_hook.py`) registered as `swarmer-post-compact-bootstrap` (`PreInvocation`) in `hooks.json`.
+- Auto-registration of Mega-Coordinator sessions on `/swarmer` and coordinator CLI commands with near-zero no-op overhead for non-Swarmer and child sessions.
+- Idempotent `SYSTEM` `CHECKPOINT` watermark tracking and zero-RPC offline `build_bootstrap_digest(..., offline=True)` injection once per compaction.
+- Config key `auto_bootstrap_after_compact` (default `true`, precedence `.swarmer.json > user config > default`).
+
+### Changed
+- Updated `plugin.json` to `1.3.1`, `README.md`, `skills/swarmer/SKILL.md`, and unit tests.
+
+## [1.3.0] - 2027-01-01
+
+### Added
+- **Wave 1 — Control & Model Defaults:**
+  - Stall watchdog in `wait` (`--stall-timeout`, default `600s`, `0` disables) based on `created_ts`, `updateTime`, and transcript `mtime` (`exit 4` without cancelling or deleting).
+  - `swarmer.py cancel` for local (archiving via `UpdateConversation`, optional `--keep-open`) and remote SSH tasks (process-group `SIGTERM`), with self-cancel and `DONE.json` guards.
+  - Safe `swarmer.py merge` (`--dry-run` via `git merge-tree --write-tree`, `--ff-only`, `--squash`, `--no-cleanup`, conflict auto-rollback).
+  - Multi-task `swarmer.py wait <id1> [id2 ...]` with `--any` and summary table output.
+  - Configurable model/cross-verify defaults (`default_model`, `default_fallback_model`, `default_verifier_model`, `default_cross_verify`), `--no-fallback`, `--cross-verify` / `--no-cross-verify`, and `swarmer.py models`.
+- **Wave 2 — Remote Parity, Operations & CI:**
+  - Operations module (`scripts/swarmer_ops.py`) implementing `bootstrap` (`--json`, `--limit`), `init` (`--dry-run`, `--with-gate`, `--force`), `doctor` (`--all-targets`), and `stats` (`--days`, `--all-projects`).
+  - Shared `worktree_hygiene` metrics and warning thresholds (`>= 3` uncleaned worktrees or `>= 500 MB`) across `status`, `stats`, `doctor`, and `bootstrap`.
+  - `swarmer.py targets sync` with path-traversal protection, SHA-256 drift detection, atomic base64 transfer, exec-bit preservation, and `--dry-run`.
+  - Remote git attestation, automatic `pull_artifacts` (20 MiB per-file cap, `--no-pull` opt-out), and live remote `inspect`.
+  - GitHub Actions CI workflow (`.github/workflows/ci.yml`) with `py_compile`, AST stdlib-only import audit, `unittest`, and `doctor`.
+
+## [1.2.1] - 2027-01-01
+
+### Changed
+- Changed default `auto_archive_keep_last` from `0` to `10` so the 10 newest succeeded sessions per project stay visible in the sidebar.
+- Hardened `keep-last` edge cases in `archive` and auto-archiving logic.
+
+## [1.2.0] - 2026-12-31
+
+### Added
+- Safe post-idle auto-archiving (`auto_archive: "ok"`, waits for `RUN_STATE_IDLE` before archiving; keeps `conversation://` links clickable).
+- Global `swarmer.py config` command (`show`, `set`, `reset`).
+- Enhanced `swarmer.py archive` cleanup (`--done`, `--stopped`, `--all`, `--keep-last`, `--older-than`, `--dry-run`, `--all-projects`).
+
+## [1.1.0] - 2026-12-31
+
+### Added
+- Initial tagged release of the **Swarmer** Mega-Coordinator plugin for Google Antigravity (`skills/swarmer/SKILL.md`, `skills/swarmer-runner/SKILL.md`, `hooks.json`, `plugin.json`, `assets/logo.svg`, MIT `LICENSE`).
+- Tiered delegation CLI (`scripts/swarmer.py`, `scripts/swarmer_common.py`, `scripts/swarmer_git.py`, `scripts/swarmer_remote.py`, `scripts/stop_guard.py`).
+- Optional `.swarmer.json` config, nested `git_repo`, custom `worktree_create_cmd` / `worktree_cleanup_cmd`, safe `cleanup --done`, and resource pre-flight checks (`exit 6`).
+- SHA-bound completion attestation (`schema_version: 1`, `base_sha`/`head_sha`, `--access ro` mutation guard, `--cross-verify` worker model verification, `complete_gate_cmd`, `exit 7`).
+- Failure taxonomy, shared per-model 429 cooldown with fallback switching, compaction telemetry, and `resume --reuse-worktree`.
+- Non-evictable `invariants.md`, rolling `memory.md`, and live `pulse.md` injection.
+- Hybrid remote SSH `targets` (`--compute-target`, `--target` via `agy -p --server`).
+- Initial unit test suite (`tests/test_swarmer.py`).
+
+[1.6.0]: https://github.com/TON14/swarmer/compare/v1.5.0...v1.6.0
+[1.5.0]: https://github.com/TON14/swarmer/compare/v1.4.0...v1.5.0
+[1.4.0]: https://github.com/TON14/swarmer/compare/v1.3.1...v1.4.0
+[1.3.1]: https://github.com/TON14/swarmer/compare/v1.3.0...v1.3.1
+[1.3.0]: https://github.com/TON14/swarmer/compare/v1.2.1...v1.3.0
+[1.2.1]: https://github.com/TON14/swarmer/compare/v1.2.0...v1.2.1
+[1.2.0]: https://github.com/TON14/swarmer/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/TON14/swarmer/releases/tag/v1.1.0
