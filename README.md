@@ -1,4 +1,4 @@
-# Swarmer — Mega-Coordinator Plugin for Google Antigravity (`v1.2`)
+# Swarmer — Mega-Coordinator Plugin for Google Antigravity (`v1.3.0`)
 
 **Swarmer** позволяет общаться с Antigravity в **одной удобной сессии (Мега-координаторе)**, не жертвуя качеством ответов из-за переполнения контекста.
 
@@ -18,45 +18,65 @@
 
 ---
 
-## Возможности `v1.2` (по результатам полевого аудита и реального использования)
+## Возможности `v1.3`
 
-1. **Безопасное авто-архивирование сайдбара (включено по умолчанию: `auto_archive: "ok"`, `auto_archive_keep_last: 10`)**:
-   - В левой панели по умолчанию остаются видны **10 последних** успешно завершённых сессий проекта, а более старые (11-я и старше) автоматически и безопасно отправляются в архив только после перехода в `RUN_STATE_IDLE` (чтобы не прерывать активный ход). Кликабельные ссылки `conversation://<id>` в отчётах Мега-координатора продолжают открывать архивные Swarm-сессии в любой момент.
-   - Упавшие/заблокированные сессии остаются видны в сайдбаре (и автоматически архивируются при `swarmer.py resume`, чтобы не плодить дубли).
-   - Гибкая настройка глобально (`swarmer.py config set auto_archive ok|all|off`, `config set auto_archive_keep_last 10` или `0` для мгновенного архивирования), в `.swarmer.json`, через `SWARMER_AUTO_ARCHIVE` или на конкретный запуск (`--keep-open` / `--auto-archive`), плюс массовая уборка старых сессий (`swarmer.py archive --all --keep-last 10 --older-than 1 --dry-run`).
+### Базовая архитектура и гигиена контекста
+1. **Безопасное авто-архивирование сайдбара (`auto_archive: "ok"`, `auto_archive_keep_last: 10`)**:
+   - По умолчанию остаются видны **10 последних** успешно завершённых сессий проекта, а более старые автоматически архивируются только после перехода в `RUN_STATE_IDLE` (кликабельные ссылки `conversation://<id>` продолжают работать).
+   - Упавшие/заблокированные сессии остаются видны (и архивируются при `swarmer.py resume`). Настраивается глобально (`config set`), в `.swarmer.json`, через `SWARMER_AUTO_ARCHIVE` или на запуск (`--keep-open` / `--auto-archive`).
 2. **Проектный `.swarmer.json`, nested git repo, lifecycle worktree и pre-flight ресурсов**:
-   - Поддержка вложенных репозиториев (`git_repo`), кастомных хуков `worktree_create_cmd` / `worktree_cleanup_cmd`, безопасной уборки `swarmer.py cleanup --done` (отказывается удалять грязные или несмёрженные ветки без `--force`) и pre-flight проверки диска, RAM и load average до старта (`exit 6`).
+   - Поддержка вложенных репозиториев (`git_repo`), кастомных хуков `worktree_create_cmd` / `worktree_cleanup_cmd`, безопасной уборки `swarmer.py cleanup --done` (отказывается удалять грязные или несмёрженные ветки без `--force`) и pre-flight проверки диска, RAM и load average (`exit 6`).
 3. **Верифицируемые SHA-bound контракты завершения (`schema_version: 1`)**:
-   - Фиксация `base_sha` на старте и `head_sha` + реального `git diff` на `complete`; механическая блокировка (`exit 7`) при незакоммиченных изменениях в worktree, мутации файлов в `--access ro` сессии, пропущенном `--cross-verify` верификаторе (проверка по реальным транскриптам воркеров) и падении опционального `complete_gate_cmd`.
-4. **Таксономия сбоев, общий 429 cooldown, телеметрия компакций и `swarmer.py resume`**:
-   - Классификация сбоев (`quota_429`, `enospc`, `timeout`, `permission_wait`, `cancelled`, `budget_limit`, `runtime_error`, `idle_no_report`), общий файл cooldown на модель (`--fallback-model` переключает автоматически), счётчик `CHECKPOINT`-компакций и пикового контекста, а также `swarmer.py resume <task_id> --reuse-worktree` для чистого продолжения со свежим контекстом.
+   - Фиксация `base_sha` и `head_sha` + реального `git diff`; fail-closed блокировка (`exit 7`) при грязном worktree, мутации файлов в `--access ro`, пропущенном `--cross-verify` верификаторе и падении `complete_gate_cmd`.
+4. **Таксономия сбоев, общий 429 cooldown, телеметрия компакций и `resume`**:
+   - Классификация сбоев (`quota_429`, `enospc`, `timeout`, `permission_wait`, `cancelled`, `budget_limit`, `runtime_error`, `idle_no_report`), общий файл cooldown на модель, счётчик `CHECKPOINT`-компакций и пикового контекста, а также `swarmer.py resume <task_id> --reuse-worktree`.
 5. **Невытесняемые инварианты + живой `pulse.md`**:
-   - Разделение постоянных архитектурных правил (`memory pin` -> `invariants.md`, никогда не вытесняется) и скользящего лога (`memory.md`), плюс автоматическая генерация `pulse.md` при каждом `spawn` (актуальный `HEAD`, свободные ресурсы, активные параллельные задачи Swarmer, опциональный `pulse_cmd` с подсветкой `STALE`/`DRIFT`).
-6. **Гибридные локальные + удалённые SSH-таргеты (`targets.<name>`)**:
-   - `swarmer.py targets` / `status --all-targets`: одним SSH-запросом проверяет load/RAM/диск, статус `agy server` и SHA-256 дрифт `sync_files`.
-   - `--compute-target <name>`: pre-flight удалённого хоста + инъекция его снимка в `pulse.md` локального Swarm.
-   - `--target <name>`: автономный запуск задачи напрямую на удалённом хосте через официальный `agy -p --server` с возвратом `DONE.json` и `report.md` в локальный `wait`.
-7. **Stall watchdog в `swarmer.py wait` (`--stall-timeout`, по умолчанию `600`, `0` отключает)**:
-   - Отслеживает реальный прогресс работающей локальной сессии по максимуму из `created_ts`, `updateTime` координатора и воркеров и `mtime` их транскриптов (не привязывается к старту `wait`, поэтому уже зависшая задача ловится сразу).
-   - Если прогресса нет дольше `--stall-timeout`, `wait` возвращает `exit 4` со статусом `stalled_or_permission_wait` (`running_stalled_no_progress`) и кликабельной ссылкой `conversation://<id>`.
-   - Безопасный контракт: watchdog **не** отменяет, **не** убивает, **не** архивирует сессию и **не** записывает постоянный `STOPPED.json` — можно открыть сессию, одобрить запрос или явно вызвать `swarmer.py cancel <task_id>`.
-8. **Отмена задач `swarmer.py cancel <task_id> [--reason "..."] [--keep-open] [--force]`**:
-   - Локальные задачи отменяются нативно через `UpdateConversation(archived=True)` для работающих дочерних воркеров и координатора (никогда не вызывает `DeleteConversation`, транскрипты полностью сохраняются). С `--keep-open` ждёт выхода координатора из running-состояния и возвращает его в сайдбар (`archived=False`).
-   - Удалённые `--target` задачи получают `SIGTERM` в свою process group по SSH (с защитой от self-kill и сохранением удалённых файлов/транскриптов).
-   - Защита: отказывается отменять вызывающую саму себя сессию (`ANTIGRAVITY_CONVERSATION_ID`) и уже завершённую задачу с `DONE.json` без `--force`; записывает `STOPPED.json` (`reason="user_cancelled"`, `error_class="cancelled"`) и обновляет `meta.json`.
-9. **Безопасный мердж worktree `swarmer.py merge <task_id> [--ff-only] [--squash] [--no-cleanup] [--dry-run] [--force]`**:
-   - `--dry-run` проверяет `commits_ahead`, `fast_forward_possible`, `diff_stat` и конфликты через `git merge-tree --write-tree` без изменения рабочего дерева и индекса.
-   - По умолчанию требует чистый основной репозиторий, чистый worktree и `DONE.json` со статусом `ok` (иначе fail-closed `exit 7`, если не передан `--force`).
-   - Поддерживает `--ff-only`, default `--no-edit` и `--squash` (с коммитом `Swarmer: <title> (<task_id>)`), автоматически откатывает конфликты (`git merge --abort` / `git reset --merge` -> `exit 7`, репозиторий остаётся чистым), обрабатывает `already_merged`, выполняет авто-уборку worktree/ветки (если не задан `--no-cleanup`) и записывает `merged_at`/`merged_commit` в `meta.json` и `DONE.json`.
-10. **Мульти-задачный `swarmer.py wait <id1> [id2 ...] [--any]`**:
-    - Полная обратная совместимость для одного `<task_id>`.
-    - Для нескольких задач (локальных, удалённых или смешанных) опрашивает их в едином цикле без блокировки на удалённых задачах: по умолчанию ждёт все задачи и печатает сводную markdown-таблицу + отчёты с безопасным авто-архивированием (`exit 0`, если все `ok`; `exit 4`, если есть `needs_attention`/stall; `exit 5` при `--timeout`).
-    - С `--any` возвращается сразу по завершении первой задачи (`exit 0` / `exit 4`), печатая компактный статус остальных ещё работающих задач.
-11. **Настраиваемые дефолты моделей и кросс-верификации**:
-    - Новые ключи конфигурации: `default_model` (по умолчанию `gemini-helium-xhigh`), `default_fallback_model` (по умолчанию `gemini-4-neon-xhigh`; `""` или `"none"` отключает авто-fallback), `default_verifier_model` (по умолчанию `""` — наследует модель задачи или `gemini-4-neon-xhigh` при включённом `cross_verify`), `default_cross_verify` (`false`).
-    - Строгий приоритет: `CLI-флаг > .swarmer.json > user config > built-in default`. Значения `""` / `"none"` явно сбрасывают fallback/verifier, перекрывая более низкие уровни.
-    - Флаги `spawn` / `resume`: `--no-fallback` (отключает автопереключение при активном 429 cooldown) и взаимоисключающие `--cross-verify` / `--no-cross-verify`.
-    - Управление через `swarmer.py config show|set|reset` и просмотр встроенных/эффективных дефолтов с источниками через `swarmer.py models`.
+   - Постоянные правила (`memory pin` -> `invariants.md`) и скользящий лог (`memory.md`), плюс автогенерация `pulse.md` при каждом `spawn` (`HEAD`, ресурсы, активные задачи, опциональный `pulse_cmd` с подсветкой `STALE`/`DRIFT`).
+
+### Управление выполнением (`v1.3` Wave 1)
+6. **Stall watchdog в `swarmer.py wait` (`--stall-timeout`, по умолчанию `600`, `0` отключает)**:
+   - Отслеживает реальный прогресс локальной сессии по максимуму из `created_ts`, `updateTime` координатора/воркеров и `mtime` их транскриптов (без привязки к старту `wait`, поэтому зависшая задача ловится сразу).
+   - При застое возвращает `exit 4` (`stalled_or_permission_wait` / `running_stalled_no_progress`) и ссылку `conversation://<id>`. Не отменяет, не убивает, не архивирует сессию и не пишет постоянный `STOPPED.json`.
+7. **Отмена задач `swarmer.py cancel <task_id> [--reason "..."] [--keep-open] [--force]`**:
+   - Локальные задачи архивируют работающих воркеров и координатора через `UpdateConversation(archived=True)` (никогда не вызывает `DeleteConversation`; `--keep-open` возвращает координатора в сайдбар после остановки). Удалённые `--target` задачи получают `SIGTERM` в process group по SSH.
+   - Отказывается отменять вызывающую саму себя сессию (`ANTIGRAVITY_CONVERSATION_ID`) и задачи с `DONE.json` без `--force`; записывает `STOPPED.json` (`reason="user_cancelled"`, `error_class="cancelled"`).
+8. **Безопасный мердж worktree `swarmer.py merge <task_id> [--ff-only] [--squash] [--no-cleanup] [--dry-run] [--force]`**:
+   - `--dry-run` проверяет `commits_ahead`, `fast_forward_possible`, `diff_stat` и конфликты через `git merge-tree --write-tree` без изменения рабочего дерева/индекса.
+   - Fail-closed (`exit 7`) при грязном основном репозитории/worktree, отсутствии `DONE.json` со статусом `ok` или конфликтах (автоматический откат `git merge --abort` / `git reset --merge`). Поддерживает `--ff-only`, `--no-edit` и `--squash`, обрабатывает `already_merged`, выполняет авто-уборку (если нет `--no-cleanup`) и пишет `merged_at`/`merged_commit`.
+9. **Мульти-задачный `swarmer.py wait <id1> [id2 ...] [--any] [--no-pull]`**:
+   - Единый цикл опроса локальных, удалённых и смешанных задач: по умолчанию ждёт все и печатает сводную таблицу + отчёты с безопасным авто-архивированием (`exit 0`, если все `ok`; `exit 4` при `needs_attention`/stall; `exit 5` при `--timeout`).
+   - `--any` возвращается по завершении первой задачи, показывая компактный статус остальных.
+10. **Настраиваемые дефолты моделей и кросс-верификации**:
+    - Ключи `default_model` (`gemini-helium-xhigh`), `default_fallback_model` (`gemini-4-neon-xhigh`, `""`/`"none"` отключает), `default_verifier_model` (`""`), `default_cross_verify` (`false`).
+    - Приоритет: `CLI-флаг > .swarmer.json > user config > built-in default`. Флаги `--no-fallback`, `--cross-verify` / `--no-cross-verify`, команды `config show|set|reset` и `swarmer.py models`.
+
+### Паритет удалённых таргетов и операции (`v1.3` Wave 2)
+11. **Гибридные удалённые SSH-таргеты (`targets.<name>`) + полный паритет**:
+    - `swarmer.py targets [--target <name>]` и `status --all-targets`: одним SSH-запросом проверяют load/RAM/диск, статус `agy server` и SHA-256 дрифт `sync_files`.
+    - **`swarmer.py targets sync <target_name> [--dry-run] [--files f1,f2] [--cwd ...]`**: валидирует относительные пути (запрет `..`, абсолютных путей, обратных слэшей, null-байтов и выхода за пределы корня через symlink), проверяет SHA-256 дрифт, атомарно переносит изменённые файлы по base64 с сохранением exec-бита (`0o755`/`0o644`) и повторно сверяет SHA-256 (`--dry-run` показывает `would_sync`, `in_sync`, `missing_local`; exit `0` при успехе, `1` при ошибках или отсутствующих локальных файлах).
+    - **Удалённая git-аттестация**: перед и после `agy -p` удалённый wrapper фиксирует `base_sha`, `head_sha`, `commits_added`, `dirty_files`, `new_dirty_files` и `actual_files_changed` (для `--access ro` исключает предсуществовавшие грязные файлы; не-git каталоги обрабатываются безопасно с `in_git: false`). Снимок попадает в `DONE.json` (`files_changed`, `attestation`) и `report.md`.
+    - **Авто-вытягивание артефактов (`pull_artifacts` / `--no-pull`)**: при успешном завершении удалённой задачи файлы из `target.pull_artifacts` атомарно скачиваются локально с защитой от path traversal и лимитом `20 MiB` на файл; результат записывается в `pulled_artifacts` (`DONE.json` и `report.md`). Флаг `wait --no-pull` отключает скачивание.
+    - **Живой удалённый `inspect <task_id>`**: для незавершённых удалённых задач опрашивает `poll_remote_task` и выводит актуальные `running`, `done`, `log_tail` (ошибки SSH безопасно попадают в `live.error`).
+12. **`swarmer.py bootstrap [--json] [--limit 5] [--cwd ...] [--project-id ...]`**:
+    - Компактный дайджест (`<= ~40` строк в текстовом режиме или JSON) для быстрого восстановления Мега-координатора после `/compact` или при возобновлении старого чата: все закреплённые `invariants.md`, последние `limit` записей `memory.md`, активные и недавние задачи с ссылками `conversation://<id>` и подсказками о несмёрженных ветках, активные 429 cooldown, эффективные дефолты конфига и предупреждение о гигиене worktree.
+13. **`swarmer.py init [--dry-run] [--with-gate] [--force] [--cwd ...]`**:
+    - Генерирует `.swarmer.json` атомарно: автоматически определяет единственный вложенный git-репозиторий (`git_repo`, либо перечисляет `git_repo_candidates` при нескольких), распознаёт тестовую команду (`pytest`, `python3 -m unittest discover -s tests -v`, `cargo test`, `npm test`, `go test ./...`), добавляет `complete_gate_cmd` только с `--with-gate` и отказывается перезаписывать существующий `.swarmer.json` без `--force` (`exit 2`).
+14. **`swarmer.py doctor [--all-targets] [--cwd ...]`**:
+    - Диагностика окружения (`exit 0` при `healthy`, иначе `1`): файлы плагина и хуков, `agy plugin validate --strict` (пропускается вне Antigravity/CI), Conversation RPC (пропускается без env), `git`, локальный pre-flight, активные cooldown, гигиена worktree и опциональный опрос удалённых SSH-таргетов (`--all-targets`).
+15. **`swarmer.py stats [--days 0] [--all-projects] [--cwd ...] [--project-id ...]` и гигиена worktree**:
+    - Агрегирует счётчики задач, процент успеха, разбивки по `mode`/`model`/`target`/`error_class`, задержки (`avg`/`median`/`max`), токены, `compactions` и `max_peak_context_tokens`.
+    - Общая метрика `worktree_hygiene` (`uncleaned_count`, `uncleaned_mb`, `warning` при `>= 3` неубранных worktree или `>= 500 MB`) отображается в `status`, `stats`, `doctor` и `bootstrap`.
+
+---
+
+## CI (GitHub Actions)
+
+Workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) запускается на `push` и `pull_request` в `main` с матрицей Python `3.10` и `3.12` (`permissions: contents: read`):
+
+1. `python3 -m py_compile scripts/*.py tests/*.py`
+2. AST-аудит всех `scripts/*.py` на использование только stdlib (`sys.stdlib_module_names`) и локальных sibling-модулей (`swarmer_*`, `stop_guard`).
+3. `python3 -m unittest discover -s tests -v`
+4. `python3 scripts/swarmer.py doctor --cwd .`
 
 ---
 
@@ -86,7 +106,9 @@
     "cloud-qa": {
       "ssh": "build-host",
       "remote_cwd": "~/my-project",
+      "remote_git_repo": "server",
       "sync_files": ["scripts/dev.sh"],
+      "pull_artifacts": ["artifacts/report.log"],
       "preflight": {
         "min_free_disk_gb": 20.0,
         "min_avail_ram_gb": 4.0,
@@ -114,18 +136,34 @@ ln -s "$(pwd)/swarmer" ~/.gemini/config/plugins/swarmer
 ## Основные CLI-команды
 
 ```bash
+# Делегирование и ожидание
 python3 scripts/swarmer.py spawn --title "Auth refactor" --mode swarm --cross-verify --fallback-model neon-xhigh --brief "..."
 python3 scripts/swarmer.py spawn --title "Quick fix" --mode single --no-fallback --no-cross-verify --brief "..."
 python3 scripts/swarmer.py wait <task_id> --stall-timeout 600
-python3 scripts/swarmer.py wait <id1> <id2>                 # ждать все и вывести сводную таблицу
-python3 scripts/swarmer.py wait <id1> <id2> --any           # вернуться по первой завершившейся задаче
+python3 scripts/swarmer.py wait <task_id> --no-pull          # не вытягивать remote pull_artifacts
+python3 scripts/swarmer.py wait <id1> <id2>                   # ждать все и вывести сводную таблицу
+python3 scripts/swarmer.py wait <id1> <id2> --any             # вернуться по первой завершившейся задаче
 python3 scripts/swarmer.py cancel <task_id> --reason "Superseded" --keep-open
 python3 scripts/swarmer.py merge <task_id> --dry-run
 python3 scripts/swarmer.py merge <task_id> --squash
 python3 scripts/swarmer.py resume <task_id> --reuse-worktree --note "Fix edge case"
 python3 scripts/swarmer.py cleanup --done --dry-run
+
+# Восстановление, диагностика и аналитика
+python3 scripts/swarmer.py bootstrap                          # компактный дайджест после /compact
+python3 scripts/swarmer.py bootstrap --json --limit 5
+python3 scripts/swarmer.py init --dry-run --with-gate
+python3 scripts/swarmer.py init --force
+python3 scripts/swarmer.py doctor --all-targets
+python3 scripts/swarmer.py stats --days 30
+python3 scripts/swarmer.py stats --all-projects
+
+# Таргеты, инспекция, память и конфигурация
 python3 scripts/swarmer.py status --all-targets
 python3 scripts/swarmer.py targets
+python3 scripts/swarmer.py targets --target cloud-qa
+python3 scripts/swarmer.py targets sync cloud-qa --dry-run
+python3 scripts/swarmer.py targets sync cloud-qa --files scripts/dev.sh,scripts/check.sh
 python3 scripts/swarmer.py models
 python3 scripts/swarmer.py inspect <task_id>
 python3 scripts/swarmer.py memory pin "Never commit directly to upstream"
@@ -149,18 +187,20 @@ python3 scripts/swarmer.py archive --all --all-projects
 
 ```text
 swarmer/
-├── plugin.json
+├── .github/workflows/ci.yml # CI: py_compile, AST stdlib-only audit, unittest, doctor (Python 3.10 & 3.12)
+├── plugin.json              # Манифест плагина v1.3.0
 ├── hooks.json
 ├── assets/logo.svg
 ├── scripts/
-│   ├── swarmer.py          # CLI оркестрации (spawn, wait, cancel, merge, complete, resume, cleanup, status, targets, models, config, memory, cooldown)
-│   ├── swarmer_common.py   # Конфиг .swarmer.json, RPC, телеметрия транскриптов, классификация сбоев, 429 cooldown
-│   ├── swarmer_git.py      # Nested git repo, worktree/cleanup хуки, pre-flight ресурсов, complete_gate_cmd, pulse.md
-│   ├── swarmer_remote.py   # SSH-проверка таргетов/дрифта и удалённый запуск через `agy -p --server`
-│   └── stop_guard.py       # Stop-хук безопасности и классификации сбоев для дочерних сессий
+│   ├── swarmer.py           # CLI оркестрации (spawn, wait, cancel, merge, complete, resume, cleanup, bootstrap, init, doctor, stats, status, targets, models, inspect, config, memory, cooldown, archive)
+│   ├── swarmer_common.py    # Конфиг .swarmer.json, RPC, телеметрия транскриптов, классификация сбоев, 429 cooldown
+│   ├── swarmer_git.py       # Nested git repo, worktree/cleanup хуки, гигиена worktree, pre-flight ресурсов, complete_gate_cmd, pulse.md
+│   ├── swarmer_ops.py       # Реализация bootstrap, init, doctor и stats
+│   ├── swarmer_remote.py    # SSH-проверка таргетов/дрифта, targets sync, pull_artifacts, удалённая git-аттестация и запуск через `agy -p --server`
+│   └── stop_guard.py        # Stop-хук безопасности и классификации сбоев для дочерних сессий
 ├── skills/
-│   ├── swarmer/SKILL.md        # Скилл Мега-координатора (/swarmer)
-│   └── swarmer-runner/SKILL.md # Скилл исполнения для свежих дочерних сессий
+│   ├── swarmer/SKILL.md         # Скилл Мега-координатора (/swarmer)
+│   └── swarmer-runner/SKILL.md  # Скилл исполнения для свежих дочерних сессий
 └── tests/
-    └── test_swarmer.py     # Unit-тесты всех компонентов v1.2
+    └── test_swarmer.py      # Unit-тесты компонентов v1.3 (Wave 1 + Wave 2)
 ```

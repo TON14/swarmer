@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Swarmer CLI v1.2 — Mega-Coordinator orchestrator for Google Antigravity.
+"""Swarmer CLI v1.3 — Mega-Coordinator orchestrator for Google Antigravity.
 
 Features:
 - Fresh isolated Antigravity sessions (Swarm or single-agent) on exact models
@@ -12,8 +12,13 @@ Features:
   and first-class `resume [--reuse-worktree]`
 - Non-evictable pinned invariants (`memory pin`) + rolling `memory.md` +
   freshness-stamped `pulse.md` injected at spawn
-- Hybrid local + remote SSH target visibility (`targets`, `status --all-targets`,
-  `--compute-target`) and sanctioned remote execution (`--target`) via `agy -p --server`
+- Stall watchdog, safe `cancel`, safe `merge`, multi-task `wait`, configurable
+  model defaults, and safe post-idle auto-archiving
+- Hybrid local + remote SSH target parity (`targets`, `targets sync`,
+  `pull_artifacts`/`--no-pull`, remote git attestation, live remote `inspect`,
+  `status --all-targets`, `--compute-target`, `--target`)
+- Operational DX: `bootstrap` post-`/compact` digest, `init` auto-config,
+  `doctor` health checks, `stats` telemetry, and worktree hygiene warnings
 """
 
 from __future__ import annotations
@@ -80,6 +85,7 @@ from swarmer_common import (  # noqa: E402
 from swarmer_git import (  # noqa: E402
     check_local_preflight,
     cleanup_worktree,
+    collect_worktree_hygiene,
     create_worktree,
     generate_workspace_pulse,
     git_branch,
@@ -93,13 +99,21 @@ from swarmer_git import (  # noqa: E402
     resolve_git_repo,
     run_complete_gate,
 )
+from swarmer_ops import (  # noqa: E402
+    build_bootstrap_digest,
+    compute_stats,
+    detect_init_config,
+    run_doctor,
+)
 from swarmer_remote import (  # noqa: E402
     cancel_remote_task,
+    finalize_remote_done,
     get_target_config,
     poll_remote_task,
     probe_all_targets,
     probe_target,
     spawn_remote_task,
+    sync_target_files,
     wait_remote_task,
 )
 
@@ -1501,6 +1515,8 @@ def _poll_remote_once(
     tdir: Path,
     meta: dict[str, Any],
     target_cfg: dict[str, Any],
+    *,
+    pull_artifacts: bool = True,
 ) -> tuple[int | None, str]:
     """Single non-blocking poll step for a remote task; mirrors DONE/STOPPED locally."""
     task_id = meta["task_id"]
@@ -1519,47 +1535,28 @@ def _poll_remote_once(
     try:
         polled = poll_remote_task(meta, target_cfg)
     except Exception as exc:  # noqa: BLE001
+        stopped_now = read_json(stopped_path) if stopped_path.exists() else None
+        if stopped_now and stopped_now.get("error_class") == "cancelled":
+            return 4, _format_remote_stopped_msg(meta, stopped_now)
         return None, f"SSH poll error: {exc}"
+
+    stopped_now = read_json(stopped_path) if stopped_path.exists() else None
+    if stopped_now and stopped_now.get("error_class") == "cancelled":
+        return 4, _format_remote_stopped_msg(meta, stopped_now)
 
     if polled.get("done"):
         rd = polled.get("remote_done") or {}
         rc = int(rd.get("returncode", 1))
         summary = str(rd.get("summary") or "").strip()
         stderr = str(rd.get("stderr") or rd.get("error") or "").strip()
-        elapsed = float(
-            rd.get("elapsed_seconds")
-            or round(time.time() - float(meta.get("created_ts", time.time())), 1)
-        )
-        remote_cid = str(rd.get("remote_conversation_id") or "")
 
         if rc == 0:
-            done_payload = {
-                "schema_version": SCHEMA_VERSION,
-                "task_id": task_id,
-                "title": meta["title"],
-                "execution_target": target_name,
-                "conversation_id": remote_cid or f"remote:{target_name}:{task_id}",
-                "status": "ok",
-                "summary": summary[:4000],
-                "verification": f"remote agy exit=0 on {target_name}",
-                "files_changed": [],
-                "decisions": "",
-                "open_questions": "",
-                "elapsed_seconds": elapsed,
-                "completed_at": rd.get("completed_at") or now_iso(),
-                "attestation": {
-                    "remote_host": target_cfg.get("ssh"),
-                    "remote_returncode": rc,
-                    "remote_task_dir": meta.get("remote_task_dir", ""),
-                },
-            }
-            report_text = (
-                f"## Remote Task Result: {meta['title']} (`{task_id}`)\n"
-                f"- **Status**: `ok` | **Target**: `{target_name}` (`{target_cfg.get('ssh')}`) | **Duration**: {elapsed}s\n"
-                + (f"- **Remote Conversation**: `{remote_cid}`\n" if remote_cid else "")
-                + f"- **Model**: `{meta.get('model')}`\n\n"
-                f"### Summary\n{summary or '(empty output)'}\n"
+            done_payload, report_text = finalize_remote_done(
+                meta, target_cfg, rd, pull_artifacts=pull_artifacts
             )
+            stopped_after = read_json(stopped_path) if stopped_path.exists() else None
+            if stopped_after and stopped_after.get("error_class") == "cancelled":
+                return 4, _format_remote_stopped_msg(meta, stopped_after)
             atomic_write_text(tdir / "report.md", report_text)
             atomic_write_json(done_path, done_payload)
             return 0, report_text.strip()
@@ -1809,7 +1806,14 @@ def cmd_wait(args: argparse.Namespace) -> int:
             workspace_root = Path(meta.get("cwd") or os.getcwd()).resolve()
             cfg, _ = load_project_config(workspace_root)
             target_cfg = get_target_config(cfg, exec_target)
-            rc, text = wait_remote_task(meta, target_cfg, tdir, poll=poll, timeout=timeout)
+            rc, text = wait_remote_task(
+                meta,
+                target_cfg,
+                tdir,
+                poll=poll,
+                timeout=timeout,
+                pull_artifacts=not bool(args.no_pull),
+            )
             print(text)
             _print_coordinator_health_hint()
             return rc
@@ -1888,7 +1892,12 @@ def cmd_wait(args: argparse.Namespace) -> int:
             if st["is_remote"]:
                 if now < st["next_poll_ts"]:
                     continue
-                rc, text = _poll_remote_once(st["tdir"], st["meta"], st["target_cfg"])
+                rc, text = _poll_remote_once(
+                    st["tdir"],
+                    st["meta"],
+                    st["target_cfg"],
+                    pull_artifacts=not bool(args.no_pull),
+                )
                 st["next_poll_ts"] = now + max(3.0, poll)
                 if rc is None:
                     st["last_error"] = text
@@ -2525,6 +2534,16 @@ def cmd_status(args: argparse.Namespace) -> int:
     my_tr = summarize_transcript(my_cid) if my_cid else {}
     my_ctx = my_tr.get("last_context_tokens", 0)
     invs = read_invariants(pkey)
+    hygiene_full = collect_worktree_hygiene(
+        project_id=args.project_id,
+        cwd=repo_root,
+        all_projects=bool(args.all_projects),
+    )
+    worktree_hygiene = {
+        "uncleaned_count": hygiene_full["uncleaned_count"],
+        "uncleaned_mb": hygiene_full["uncleaned_mb"],
+        "warning": hygiene_full["warning"],
+    }
     out: dict[str, Any] = {
         "project_key": pkey,
         "coordinator_context_tokens": my_ctx,
@@ -2536,6 +2555,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         "memory_file": str(memory_path(pkey)),
         "memory_exists": memory_path(pkey).exists(),
         "active_cooldowns": list_active_cooldowns(),
+        "worktree_hygiene": worktree_hygiene,
         "tasks": items,
     }
     if args.all_targets:
@@ -2566,6 +2586,24 @@ def cmd_targets(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_targets_sync(args: argparse.Namespace) -> int:
+    repo_root = Path(args.cwd or os.getcwd()).resolve()
+    cfg, _ = load_project_config(repo_root)
+    tcfg = get_target_config(cfg, args.target_name)
+    files: list[str] | None = None
+    if args.files is not None:
+        files = [f.strip() for f in args.files.split(",") if f.strip()]
+    result = sync_target_files(
+        tcfg,
+        repo_root,
+        files=files,
+        dry_run=bool(args.dry_run),
+        target_name=args.target_name,
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0 if result.get("ok") else 1
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
     tdir = tasks_dir() / args.task_id
     meta = read_json(tdir / "meta.json")
@@ -2574,18 +2612,35 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         return 2
     cid = meta["conversation_id"]
     exec_target = meta.get("execution_target", "local")
+    done = read_json(tdir / "DONE.json")
+    stopped = read_json(tdir / "STOPPED.json")
     if exec_target == "local":
         snap = live_conversation_snapshot(cid)
         tr = summarize_transcript(cid)
         tokens = collect_total_tokens(cid, snap["workers"])
         link = f"[[Swarmer] {meta['title']}](conversation://{cid})"
     else:
-        snap = {"execution_target": exec_target, "remote_pid": meta.get("remote_pid")}
+        snap = {
+            "execution_target": exec_target,
+            "remote_pid": meta.get("remote_pid"),
+            "remote_task_dir": meta.get("remote_task_dir"),
+        }
+        if done is None and stopped is None:
+            try:
+                workspace_root = Path(meta.get("cwd") or os.getcwd()).resolve()
+                cfg, _ = load_project_config(workspace_root)
+                target_cfg = get_target_config(cfg, exec_target)
+                polled = poll_remote_task(meta, target_cfg)
+                snap["running"] = bool(polled.get("running"))
+                snap["done"] = bool(polled.get("done"))
+                snap["log_tail"] = str(polled.get("log_tail") or "")
+                if polled.get("remote_done") is not None:
+                    snap["remote_done"] = polled.get("remote_done")
+            except Exception as exc:  # noqa: BLE001
+                snap["error"] = str(exc)
         tr = {"last_assistant_text": ""}
         tokens = {}
         link = None
-    done = read_json(tdir / "DONE.json")
-    stopped = read_json(tdir / "STOPPED.json")
     out = {
         "meta": meta,
         "link": link,
@@ -2596,6 +2651,57 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "last_assistant_text": tr["last_assistant_text"][:1500],
     }
     print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_bootstrap(args: argparse.Namespace) -> int:
+    digest = build_bootstrap_digest(
+        cwd=args.cwd,
+        project_id=args.project_id,
+        limit=args.limit,
+        as_json=bool(args.json),
+    )
+    if args.json:
+        print(json.dumps(digest, indent=2, ensure_ascii=False))
+    else:
+        print(digest["markdown"], end="")
+    return 0
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    result = detect_init_config(
+        cwd=args.cwd,
+        with_gate=bool(args.with_gate),
+        force=bool(args.force),
+        dry_run=bool(args.dry_run),
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return int(result.get("exit_code", 0 if result.get("ok") else 1))
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    def _rpc_check() -> dict[str, Any]:
+        return conversation_rpc("ListConversations", {"pageSize": 1}, timeout=10)
+
+    result = run_doctor(
+        plugin_root(),
+        cwd=args.cwd,
+        all_targets=bool(args.all_targets),
+        probe_target_fn=probe_target,
+        rpc_check_fn=_rpc_check,
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0 if result.get("healthy") else 1
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    result = compute_stats(
+        cwd=args.cwd,
+        project_id=args.project_id,
+        days=args.days,
+        all_projects=bool(args.all_projects),
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -2964,10 +3070,42 @@ def cmd_models(args: argparse.Namespace) -> int:
     return 0
 
 
+def build_targets_sync_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="swarmer targets sync",
+        description="Sync configured or explicit local files to a remote SSH target atomically.",
+    )
+    p.add_argument("target_name", help="Target name from .swarmer.json.")
+    p.add_argument("--dry-run", action="store_true", help="Preview drift without writing remotely.")
+    p.add_argument(
+        "--files",
+        default=None,
+        help="Comma-separated relative file paths to sync (overrides target sync_files).",
+    )
+    p.add_argument("--cwd", help="Workspace directory path.")
+    p.set_defaults(func=cmd_targets_sync)
+    return p
+
+
+def _extract_targets_sync_argv(raw_argv: list[str]) -> list[str] | None:
+    if not raw_argv or raw_argv[0] != "targets":
+        return None
+    rest = raw_argv[1:]
+    if not rest:
+        return None
+    if rest[0] == "sync":
+        return rest[1:]
+    if len(rest) >= 3 and rest[0] == "--cwd" and rest[2] == "sync":
+        return ["--cwd", rest[1], *rest[3:]]
+    if len(rest) >= 2 and rest[0].startswith("--cwd=") and rest[1] == "sync":
+        return [rest[0], *rest[2:]]
+    return None
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="swarmer",
-        description="Swarmer v1.2 Mega-Coordinator CLI for Google Antigravity.",
+        description="Swarmer v1.3 Mega-Coordinator CLI for Google Antigravity.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -3072,6 +3210,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max seconds to wait for child to hit RUN_STATE_IDLE before auto-archiving (default: 15).",
     )
     wt.add_argument("--no-archive", action="store_true", help="Skip auto-archiving when wait finishes.")
+    wt.add_argument(
+        "--no-pull",
+        action="store_true",
+        help="Skip auto-pulling target pull_artifacts when a remote task completes.",
+    )
     wt.set_defaults(func=cmd_wait)
 
     cn = sub.add_parser("cancel", help="Cancel a running local or remote Swarmer task without deleting transcripts.")
@@ -3129,10 +3272,52 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("--cwd")
     st.set_defaults(func=cmd_status)
 
-    tg = sub.add_parser("targets", help="Probe remote SSH targets from .swarmer.json for health and drift.")
+    tg = sub.add_parser(
+        "targets",
+        help="Probe remote SSH targets from .swarmer.json (or use `targets sync <name>` to push files).",
+        epilog="To sync files atomically to a remote target, run: swarmer targets sync <target_name> [--dry-run] [--files f1,f2] [--cwd ...]",
+    )
     tg.add_argument("--target", help="Probe only a specific target name.")
     tg.add_argument("--cwd")
     tg.set_defaults(func=cmd_targets)
+
+    bs = sub.add_parser(
+        "bootstrap",
+        help="Print a compact post-/compact coordinator digest (invariants, memory, tasks, cooldowns, hygiene).",
+    )
+    bs.add_argument("--json", action="store_true", help="Output structured JSON instead of markdown.")
+    bs.add_argument("--limit", type=int, default=5, help="Max memory entries and recent finished tasks (default: 5).")
+    bs.add_argument("--cwd", help="Workspace directory path.")
+    bs.add_argument("--project-id", help="Override ANTIGRAVITY_PROJECT_ID.")
+    bs.set_defaults(func=cmd_bootstrap)
+
+    ini = sub.add_parser(
+        "init",
+        help="Detect repository layout and test command to scaffold `.swarmer.json`.",
+    )
+    ini.add_argument("--dry-run", action="store_true", help="Preview generated config without writing.")
+    ini.add_argument("--with-gate", action="store_true", help="Set complete_gate_cmd when a test command is detected.")
+    ini.add_argument("--force", action="store_true", help="Overwrite an existing `.swarmer.json`.")
+    ini.add_argument("--cwd", help="Workspace directory path.")
+    ini.set_defaults(func=cmd_init)
+
+    doc = sub.add_parser(
+        "doctor",
+        help="Run health checks on plugin files, git, preflight, RPC, cooldowns, worktrees, and optional targets.",
+    )
+    doc.add_argument("--all-targets", action="store_true", help="Also probe configured remote SSH targets.")
+    doc.add_argument("--cwd", help="Workspace directory path.")
+    doc.set_defaults(func=cmd_doctor)
+
+    stt = sub.add_parser(
+        "stats",
+        help="Aggregate task outcomes, error classes, latencies, token/compaction telemetry, and worktree hygiene.",
+    )
+    stt.add_argument("--days", type=float, default=0, help="Filter to tasks created within the last N days (0 = all).")
+    stt.add_argument("--all-projects", action="store_true", help="Aggregate across all projects.")
+    stt.add_argument("--cwd", help="Workspace directory path.")
+    stt.add_argument("--project-id", help="Override ANTIGRAVITY_PROJECT_ID.")
+    stt.set_defaults(func=cmd_stats)
 
     ins = sub.add_parser("inspect", help="Inspect a specific task's live state, workers, tokens, and attestation.")
     ins.add_argument("task_id")
@@ -3185,8 +3370,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    sync_argv = _extract_targets_sync_argv(raw_argv)
+    if sync_argv is not None:
+        parser = build_targets_sync_parser()
+        args = parser.parse_args(sync_argv)
+    else:
+        parser = build_parser()
+        args = parser.parse_args(raw_argv)
     try:
         return int(args.func(args))
     except RuntimeError as exc:

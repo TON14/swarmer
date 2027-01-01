@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Byte-compile scripts and tests
+        run: python3 -m py_compile scripts/*.py tests/*.py
+
+      - name: Audit scripts for stdlib-only imports
+        run: |
+          python3 - <<'EOF'
+          import ast
+          import pathlib
+          import sys
+
+          scripts = sorted(pathlib.Path("scripts").glob("*.py"))
+          if not scripts:
+              print("No scripts found in scripts/", file=sys.stderr)
+              sys.exit(1)
+
+          siblings = {p.stem for p in scripts}
+          allowed_siblings = {
+              s for s in siblings if s.startswith("swarmer_") or s == "stop_guard"
+          }
+          stdlib = set(sys.stdlib_module_names)
+          errors = []
+
+          for path in scripts:
+              tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      for alias in node.names:
+                          top = alias.name.split(".", 1)[0]
+                          if top not in stdlib and top not in allowed_siblings:
+                              errors.append(
+                                  f"{path}:{node.lineno}: disallowed import '{alias.name}'"
+                              )
+                  elif isinstance(node, ast.ImportFrom):
+                      if node.level > 0:
+                          if node.level != 1:
+                              errors.append(
+                                  f"{path}:{node.lineno}: disallowed relative import level {node.level}"
+                              )
+                          elif node.module:
+                              top = node.module.split(".", 1)[0]
+                              if top not in allowed_siblings:
+                                  errors.append(
+                                      f"{path}:{node.lineno}: disallowed relative import '.{node.module}'"
+                                  )
+                          else:
+                              for alias in node.names:
+                                  if alias.name not in allowed_siblings:
+                                      errors.append(
+                                          f"{path}:{node.lineno}: disallowed relative import 'from . import {alias.name}'"
+                                      )
+                      elif not node.module:
+                          errors.append(
+                              f"{path}:{node.lineno}: empty module in ImportFrom"
+                          )
+                      else:
+                          top = node.module.split(".", 1)[0]
+                          if top not in stdlib and top not in allowed_siblings:
+                              errors.append(
+                                  f"{path}:{node.lineno}: disallowed import 'from {node.module} import ...'"
+                              )
+
+          if errors:
+              for err in errors:
+                  print(err, file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Stdlib-only import audit passed for {len(scripts)} script(s).")
+          EOF
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run swarmer doctor
+        run: python3 scripts/swarmer.py doctor --cwd .

@@ -9,7 +9,7 @@ description: >-
   ordinary user chats.
 ---
 
-# Swarmer Runner — Isolated Child Execution Playbook (`v1.2`)
+# Swarmer Runner — Isolated Child Execution Playbook (`v1.3`)
 
 You are a fresh, clean-context execution session spawned by the Swarmer
 Mega-Coordinator. Your job is to execute the assigned task thoroughly, verify
@@ -38,6 +38,21 @@ concise structured report.
      `complete --status ok` (dirty worktrees fail closed with exit code `7`).
    - **Read-only (`Access: ro`)**: do NOT create, edit, or delete project files
      (any new dirty files or `HEAD` movement fail closed with exit code `7`).
+   - **Remote `--target` tasks**: remote git attestation (`base_sha`..`head_sha`,
+     `commits_added`, `dirty_files`, `actual_files_changed`; `ro` excludes
+     pre-existing dirty files; non-git dirs fall back safely) is captured
+     automatically and mirrored into `DONE.json` and `report.md`. Configured
+     `pull_artifacts` are auto-pulled back locally on `status=ok` unless the
+     parent passes `wait --no-pull`.
+4. **Stay observable for watchdog & hygiene checks**:
+   - The parent's `swarmer.py wait` runs a stall watchdog (`--stall-timeout`,
+     default `600s`) using coordinator/worker `updateTime` and transcript
+     `mtime`; keep work progressing so healthy runs never look stalled.
+   - If the user runs `swarmer.py cancel <task_id>`, Swarmer records
+     `STOPPED.json` (`error_class="cancelled"`) and preserves transcripts.
+   - Keep worktrees clean and committed so the Mega-Coordinator can safely run
+     `merge` or `cleanup --done` (3+ uncleaned worktrees or >= 500 MB trigger
+     hygiene warnings in `status`, `stats`, `doctor`, and `bootstrap`).
 
 ---
 

@@ -4,14 +4,15 @@ description: >-
   Mega-Coordinator mode: keep this conversation clean and thin as your single
   human-facing control plane while delegating coding, research, and parallel
   multi-file work to fresh Gemini Helium (XHigh) subagents and isolated Swarm
-  sessions with SHA-bound verification, live workspace pulse, 429 recovery,
-  worktree lifecycle management, and optional remote target visibility/dispatch.
+  sessions with SHA-bound verification, stall watchdogs, cancel, safe merge,
+  multi-wait, live workspace pulse, 429 recovery, worktree hygiene, remote
+  target sync/pull parity, bootstrap, init, doctor, and stats.
   Activate when the user invokes /swarmer or asks to work in Mega-Coordinator /
   Swarmer mode. NEVER activate inside a spawned child session whose prompt
   contains SWARMER_TASK_ID.
 ---
 
-# Swarmer — Mega-Coordinator Playbook (`v1.2`)
+# Swarmer — Mega-Coordinator Playbook (`v1.3`)
 
 You are operating as a **Mega-Coordinator**: the user chats comfortably in this
 single continuous session, while actual technical work executes in **fresh,
@@ -41,6 +42,17 @@ synthesis** — NOT heavy file reading or raw debugging.
      (`memory.md`).
 4. **Watch your own context size**: if `swarmer.py wait` or `status` flags
    context > 120k tokens, proactively suggest `/compact` to the user.
+5. **Re-anchor after `/compact` or resume**: immediately after `/compact`, or
+   when resuming an older Mega-Coordinator chat, run:
+   ```bash
+   python3 "<SWARMER_CLI>" bootstrap
+   ```
+   (Add `--json` when you need structured fields, or `--limit 5` to tune recent
+   entries.) This prints a compact digest (`<= ~40` lines) with pinned
+   `invariants.md`, recent `memory.md` entries, active/recent tasks with
+   `conversation://` links and unmerged worktree hints, active 429 cooldowns,
+   effective config defaults, and uncleaned worktree warnings — without bloating
+   context.
 
 ---
 
@@ -119,8 +131,12 @@ Key flags:
   load/disk/RAM/drift pre-flight and injects its live snapshot into `pulse.md`
   for a local Swarm that offloads builds/tests remotely.
 - `--target <name>`: dispatches the session directly onto a remote target
-  running `agy server` via `agy -p --server` over SSH and mirrors the result
-  back into `wait`.
+  running `agy server` via `agy -p --server` over SSH. Remote runs capture git
+  attestation (`base_sha`, `head_sha`, `commits_added`, `dirty_files`,
+  `actual_files_changed`; `ro` excludes pre-existing dirty files; non-git dirs
+  fall back cleanly with `in_git: false`), auto-pull configured
+  `pull_artifacts` on `status=ok` (up to 20 MiB each unless `--no-pull` is
+  passed to `wait`), and mirror results back into `DONE.json` and `report.md`.
 - `--strict-sync`: blocks spawn if any configured remote `sync_files` drifted.
 - `--auto-archive ok|all|off` / `--keep-open`: controls sidebar hygiene after
   completion (default is `ok` with `auto_archive_keep_last: 10`: the 10 newest
@@ -139,6 +155,7 @@ Key flags:
    `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 600`:
    ```bash
    python3 "<SWARMER_CLI>" wait <task_id>                   # single task (default --stall-timeout 600)
+   python3 "<SWARMER_CLI>" wait <task_id> --no-pull         # skip auto-pull of remote pull_artifacts
    python3 "<SWARMER_CLI>" wait <id1> <id2>                 # wait-all consolidated summary table + reports
    python3 "<SWARMER_CLI>" wait <id1> <id2> --any           # return on first completed task + sibling status
    ```
@@ -198,10 +215,22 @@ When `spawn` or `wait` finishes:
 
 ## 5. Utility & Lifecycle Commands
 
-- **Live dashboard, cooldowns & targets:**
-  `python3 "<SWARMER_CLI>" status` (add `--all-targets` to probe remote SSH targets)
-- **Probe remote targets & file drift:**
-  `python3 "<SWARMER_CLI>" targets`
+- **Live dashboard, cooldowns, worktree hygiene & targets:**
+  `python3 "<SWARMER_CLI>" status` (includes `worktree_hygiene`; add `--all-targets` to probe remote SSH targets)
+- **Bootstrap digest after `/compact` or resuming an older chat:**
+  `python3 "<SWARMER_CLI>" bootstrap [--json] [--limit 5] [--cwd ...] [--project-id ...]`
+- **Initialize project `.swarmer.json`:**
+  `python3 "<SWARMER_CLI>" init [--dry-run] [--with-gate] [--force] [--cwd ...]`
+  - Auto-detects a single nested git repo (or lists `git_repo_candidates`), detects likely test commands, only sets `complete_gate_cmd` with `--with-gate`, and refuses overwrite without `--force` (exit `2`).
+- **Environment & target health diagnostics:**
+  `python3 "<SWARMER_CLI>" doctor [--all-targets] [--cwd ...]`
+  - Checks plugin files, `agy plugin validate --strict` (skipped outside Antigravity/CI), Conversation RPC (skipped without env), `git`, local pre-flight, cooldowns, worktree hygiene warnings (`>= 3` worktrees or `>= 500 MB`), and optional remote targets.
+- **Historical execution stats & hygiene metrics:**
+  `python3 "<SWARMER_CLI>" stats [--days 0] [--all-projects] [--cwd ...] [--project-id ...]`
+- **Probe remote targets, drift & sync files:**
+  `python3 "<SWARMER_CLI>" targets [--target <name>]`
+  `python3 "<SWARMER_CLI>" targets sync <target_name> [--dry-run] [--files f1,f2] [--cwd ...]`
+  - Validates relative paths strictly, pushes drifted/missing files atomically via base64 with mode preservation and SHA-256 verification (exit `0` on full sync, `1` on errors/missing local files).
 - **Cancel a running/stuck task cleanly (preserves transcripts):**
   `python3 "<SWARMER_CLI>" cancel <task_id> [--reason "..."] [--keep-open] [--force]`
   - Local: archives running child workers and coordinator via
@@ -230,7 +259,9 @@ When `spawn` or `wait` finishes:
   `python3 "<SWARMER_CLI>" models`
 - **Pinned invariants & rolling memory:**
   `python3 "<SWARMER_CLI>" memory show` / `memory pin "<rule>"` / `memory unpin "<idx-or-text>"` / `memory add "<note>"`
-- **Inspect one task:** `python3 "<SWARMER_CLI>" inspect <task_id>`
+- **Inspect one task (live poll for running remote tasks):**
+  `python3 "<SWARMER_CLI>" inspect <task_id>`
+  - For unfinished remote `--target` tasks, polls `poll_remote_task` live and surfaces `running`, `done`, and `log_tail` (or `live.error` on SSH failure).
 - **Cooldown management:** `python3 "<SWARMER_CLI>" cooldown show` / `cooldown clear`
 - **Config management (archive hygiene + model/verification defaults):**
   `python3 "<SWARMER_CLI>" config show` /

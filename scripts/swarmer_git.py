@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Git nested-repo/worktree lifecycle, resource pre-flight, completion gates,
-and freshness-stamped workspace pulse generation for Swarmer."""
+"""Git nested-repo/worktree lifecycle, worktree hygiene, resource pre-flight,
+completion gates, and freshness-stamped workspace pulse generation for Swarmer v1.3."""
 
 from __future__ import annotations
 
@@ -8,18 +8,22 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
-from swarmer_common import now_iso, state_root
+from swarmer_common import now_iso, project_key, read_json, state_root, tasks_dir
 
 DEFAULT_PREFLIGHT: dict[str, float] = {
     "min_free_disk_gb": 2.0,
     "min_avail_ram_gb": 0.5,
     "max_load_per_cpu": 4.0,
 }
+
+WORKTREE_WARN_COUNT = 3
+WORKTREE_WARN_MB = 500.0
 
 _WARN_LINE_RE = re.compile(r"\b(STALE|DRIFT|WARN|WARNING|ERROR|ENOSPC|FULL)\b", re.IGNORECASE)
 
@@ -297,6 +301,170 @@ def _estimate_dir_bytes(path: Path) -> int:
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
     return 0
+
+
+def _safe_dir_bytes(path: Path) -> int:
+    """Safely sum regular file sizes inside `path` without following symlinks."""
+    try:
+        if path.is_symlink() or not path.is_dir():
+            return 0
+    except OSError:
+        return 0
+
+    total = 0
+    seen_inodes: set[tuple[int, int]] = set()
+    try:
+        for dirpath, _dirnames, filenames in os.walk(path, followlinks=False, onerror=lambda _err: None):
+            for name in filenames:
+                fpath = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(fpath)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                key = (st.st_dev, st.st_ino)
+                if key in seen_inodes:
+                    continue
+                seen_inodes.add(key)
+                total += st.st_size
+    except OSError:
+        return total
+    return total
+
+
+def collect_worktree_hygiene(
+    tasks_root: Path | None = None,
+    project_id: str | None = None,
+    cwd: str | Path | None = None,
+    project_key_filter: str | None = None,
+    all_projects: bool = False,
+    count_threshold: int = WORKTREE_WARN_COUNT,
+    mb_threshold: float = WORKTREE_WARN_MB,
+) -> dict[str, Any]:
+    """Scan completed/stopped tasks whose `worktree_path` still exists on disk.
+
+    Skips broken symlinks and permission errors, and never follows symlinks
+    outside each worktree directory.
+    """
+    root = Path(tasks_root) if tasks_root is not None else tasks_dir()
+    if not root.exists():
+        return {
+            "uncleaned_count": 0,
+            "uncleaned_bytes": 0,
+            "uncleaned_mb": 0.0,
+            "worktrees": [],
+            "warning": None,
+        }
+
+    filter_mode = "all"
+    target_pid = ""
+    target_pkey = ""
+    if not all_projects:
+        if project_key_filter:
+            filter_mode = "pkey"
+            target_pkey = str(project_key_filter).strip()
+        elif project_id is not None and str(project_id).strip():
+            filter_mode = "pid_or_pkey"
+            target_pid = str(project_id).strip()
+            target_pkey = project_key(target_pid, str(cwd) if cwd is not None else None)
+        elif cwd is not None:
+            filter_mode = "pkey"
+            target_pkey = project_key(None, str(cwd))
+
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        entries = []
+
+    active_wt_paths: set[str] = set()
+    candidates_by_wt: dict[str, tuple[float, str, Path, dict[str, Any]]] = {}
+
+    for tdir in entries:
+        if not tdir.is_dir():
+            continue
+        meta = read_json(tdir / "meta.json")
+        if not isinstance(meta, dict):
+            continue
+        wt_str = str(meta.get("worktree_path") or "").strip()
+        if not wt_str:
+            continue
+
+        done_path = tdir / "DONE.json"
+        stopped_path = tdir / "STOPPED.json"
+        has_done = done_path.exists()
+        has_stopped = stopped_path.exists()
+        if not (has_done or has_stopped):
+            try:
+                active_wt_paths.add(os.path.realpath(wt_str))
+            except OSError:
+                pass
+            continue
+
+        if filter_mode == "pkey" and meta.get("project_key") != target_pkey:
+            continue
+        if filter_mode == "pid_or_pkey":
+            if meta.get("project_id") != target_pid and meta.get("project_key") != target_pkey:
+                continue
+
+        wt_path = Path(wt_str)
+        try:
+            if wt_path.is_symlink() or not wt_path.is_dir():
+                continue
+            real_wt = os.path.realpath(wt_str)
+        except OSError:
+            continue
+
+        if has_done:
+            done_obj = read_json(done_path) or {}
+            status = f"done:{done_obj.get('status') or 'ok'}"
+        else:
+            stopped_obj = read_json(stopped_path) or {}
+            status = f"stopped:{stopped_obj.get('error_class') or stopped_obj.get('reason') or 'stopped'}"
+
+        raw_ts = meta.get("created_ts")
+        created_ts = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else 0.0
+        row = {
+            "task_id": str(meta.get("task_id") or tdir.name),
+            "status": status,
+            "worktree_path": wt_str,
+            "worktree_branch": str(meta.get("worktree_branch") or ""),
+        }
+        prev = candidates_by_wt.get(real_wt)
+        if prev is None or (created_ts, tdir.name) > (prev[0], prev[1]):
+            candidates_by_wt[real_wt] = (created_ts, tdir.name, wt_path, row)
+
+    worktrees: list[dict[str, Any]] = []
+    for real_wt, (_ts, _name, wt_path, row) in sorted(candidates_by_wt.items(), key=lambda kv: kv[1][1]):
+        if real_wt in active_wt_paths:
+            continue
+        size_bytes = _safe_dir_bytes(wt_path)
+        size_mb = round(size_bytes / (1024 * 1024), 2)
+        worktrees.append(
+            {
+                **row,
+                "size_bytes": size_bytes,
+                "size_mb": size_mb,
+            }
+        )
+
+    uncleaned_count = len(worktrees)
+    uncleaned_bytes = sum(int(w["size_bytes"]) for w in worktrees)
+    uncleaned_mb = round(uncleaned_bytes / (1024 * 1024), 2)
+    warning: str | None = None
+    if uncleaned_count >= count_threshold or uncleaned_mb >= mb_threshold:
+        warning = (
+            f"{uncleaned_count} uncleaned completed/stopped worktree(s) "
+            f"({uncleaned_mb:.2f} MB) still on disk; run `swarmer.py cleanup --done`."
+        )
+
+    return {
+        "uncleaned_count": uncleaned_count,
+        "uncleaned_bytes": uncleaned_bytes,
+        "uncleaned_mb": uncleaned_mb,
+        "worktrees": worktrees,
+        "warning": warning,
+    }
 
 
 def _branch_exists(repo: Path, branch: str) -> bool:

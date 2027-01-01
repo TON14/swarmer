@@ -2456,5 +2456,1149 @@ class TestSwarmerWave1(unittest.TestCase):
             self.assertIn("model_in_cooldown", err_rnf)
 
 
+class TestSwarmerWave2(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state_dir = self.root / "state"
+        self.app_data = self.root / "appdata"
+        self.workspace = self.root / "ws"
+        self.remote_dir = self.root / "remote_ws"
+        self.workspace.mkdir(parents=True)
+        self.remote_dir.mkdir(parents=True)
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "SWARMER_STATE_DIR": str(self.state_dir),
+                "SWARMER_NO_DETACH": "1",
+                "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
+                "ANTIGRAVITY_PROJECT_ID": "proj-wave2",
+                "ANTIGRAVITY_CONVERSATION_ID": "coord-main-w2",
+                "ANTIGRAVITY_LS_ADDRESS": "localhost:9999",
+                "ANTIGRAVITY_CSRF_TOKEN": "test-token",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+
+    def tearDown(self) -> None:
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def _run_remote_script(self, script: str, payload: dict) -> dict:
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+
+    def _create_task(
+        self,
+        task_id: str,
+        conv_id: str,
+        *,
+        title: str | None = None,
+        project_key: str = "proj-wave2",
+        project_id: str = "proj-wave2",
+        mode: str = "single",
+        access: str = "rw",
+        model: str = "gemini-helium-xhigh",
+        execution_target: str = "local",
+        created_ts: float | None = None,
+        extra_meta: dict | None = None,
+    ) -> Path:
+        tdir = self.state_dir / "tasks" / task_id
+        tdir.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "task_id": task_id,
+            "title": title or task_id,
+            "conversation_id": conv_id,
+            "execution_target": execution_target,
+            "project_key": project_key,
+            "project_id": project_id,
+            "cwd": str(self.workspace),
+            "mode": mode,
+            "access": access,
+            "model": model,
+            "created_ts": time.time() if created_ts is None else created_ts,
+            "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        if extra_meta:
+            meta.update(extra_meta)
+        swarmer.atomic_write_json(tdir / "meta.json", meta)
+        return tdir
+
+    def _make_fake_agy(self, script_body: str) -> Path:
+        agy = self.root / "fake_agy.py"
+        agy.write_text("#!/usr/bin/env python3\n" + script_body, encoding="utf-8")
+        agy.chmod(0o755)
+        return agy
+
+    def _run_wrapper(self, spec: dict, task_name: str) -> dict:
+        rdir = self.root / f"rem_task_{task_name}"
+        rdir.mkdir(parents=True, exist_ok=True)
+        wrapper_path = rdir / "run_remote.py"
+        wrapper_path.write_text(swarmer_remote._REMOTE_WRAPPER_CODE, encoding="utf-8")
+        spec_path = rdir / "spec.json"
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        subprocess.run(
+            [sys.executable, str(wrapper_path), str(spec_path)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        return json.loads((rdir / "remote_done.json").read_text(encoding="utf-8"))
+
+    def test_remote_git_attestation_and_report_mirroring(self) -> None:
+        # 1. rw repo: commits 1 file and leaves 1 new dirty file
+        rw_repo = self.root / "rw_repo"
+        base_sha = _init_git_repo(rw_repo)
+        agy_rw = self._make_fake_agy(
+            f"""
+import json, subprocess
+from pathlib import Path
+repo = Path({str(rw_repo)!r})
+(repo / "added.py").write_text("print('hi')\\n", encoding="utf-8")
+subprocess.run(["git", "-C", str(repo), "add", "added.py"], check=True)
+subprocess.run(["git", "-C", str(repo), "commit", "-m", "add added.py"], check=True, capture_output=True)
+(repo / "wip.txt").write_text("dirty\\n", encoding="utf-8")
+print(json.dumps({{"conversation_id": "rem-c1", "result": "Committed added.py"}}))
+"""
+        )
+        rd_rw = self._run_wrapper(
+            {
+                "remote_cwd": str(rw_repo),
+                "remote_git_repo": "",
+                "access": "rw",
+                "agy_bin": str(agy_rw),
+                "prompt": "do rw",
+                "model": "gemini-helium-xhigh",
+                "agy_mode": "agent",
+            },
+            "rw",
+        )
+        git_rw = rd_rw["git"]
+        self.assertTrue(git_rw["in_git"])
+        self.assertEqual(git_rw["base_sha"], base_sha)
+        self.assertNotEqual(git_rw["head_sha"], base_sha)
+        self.assertEqual(git_rw["commits_added"], 1)
+        self.assertIn("added.py", git_rw["actual_files_changed"])
+        self.assertIn("wip.txt", git_rw["actual_files_changed"])
+        self.assertEqual(git_rw["dirty_files"], ["wip.txt"])
+
+        # Mirror into local DONE.json & report.md via wait_remote_task
+        tdir_rw = self._create_task(
+            "t-att-rw",
+            "remote:cloud-1:t-att-rw",
+            title="Remote RW Attestation",
+            execution_target="cloud-1",
+            extra_meta={"remote_task_dir": "/tmp/rem-rw"},
+        )
+        meta_rw = swarmer.read_json(tdir_rw / "meta.json")
+        with mock.patch.object(
+            swarmer_remote,
+            "_ssh_python",
+            return_value={"done": True, "running": False, "remote_done": rd_rw, "log_tail": ""},
+        ):
+            rc, report = swarmer_remote.wait_remote_task(
+                meta_rw, {"ssh": "build-host"}, tdir_rw, poll=1, timeout=10
+            )
+        self.assertEqual(rc, 0)
+        done_rw = swarmer.read_json(tdir_rw / "DONE.json")
+        self.assertEqual(done_rw["files_changed"], ["added.py", "wip.txt"])
+        self.assertTrue(done_rw["attestation"]["in_git"])
+        self.assertEqual(done_rw["attestation"]["base_sha"], base_sha)
+        self.assertEqual(done_rw["attestation"]["commits_added"], 1)
+        self.assertTrue(done_rw["attestation"]["dirty_tree"])
+        self.assertIn(
+            f"Attestation: git={base_sha[:12]}..{git_rw['head_sha'][:12]} (+1 commits) | dirty=yes (1)",
+            report,
+        )
+        self.assertIn("### Files Changed (git-verified)", report)
+
+        # 2. ro repo with pre-existing dirty file excludes pre-existing dirty file
+        ro_repo = self.root / "ro_repo"
+        _init_git_repo(ro_repo)
+        (ro_repo / "preexisting.txt").write_text("already dirty\n", encoding="utf-8")
+        agy_ro = self._make_fake_agy(
+            f"""
+import json
+from pathlib import Path
+repo = Path({str(ro_repo)!r})
+(repo / "new_ro_leak.txt").write_text("leak\\n", encoding="utf-8")
+print(json.dumps({{"conversation_id": "rem-c2", "result": "ro check"}}))
+"""
+        )
+        rd_ro = self._run_wrapper(
+            {
+                "remote_cwd": str(ro_repo),
+                "remote_git_repo": "",
+                "access": "ro",
+                "agy_bin": str(agy_ro),
+                "prompt": "do ro",
+                "model": "gemini-helium-xhigh",
+                "agy_mode": "agent",
+            },
+            "ro",
+        )
+        self.assertTrue(rd_ro["git"]["in_git"])
+        self.assertEqual(rd_ro["git"]["actual_files_changed"], ["new_ro_leak.txt"])
+        self.assertIn("preexisting.txt", rd_ro["git"]["dirty_files"])
+
+        # 3. Non-git directory falls back gracefully
+        non_git = self.root / "plain_dir"
+        non_git.mkdir()
+        agy_ng = self._make_fake_agy(
+            'import json\nprint(json.dumps({"conversation_id": "rem-c3", "result": "plain ok"}))\n'
+        )
+        rd_ng = self._run_wrapper(
+            {
+                "remote_cwd": str(non_git),
+                "remote_git_repo": "",
+                "access": "rw",
+                "agy_bin": str(agy_ng),
+                "prompt": "plain",
+                "model": "gemini-helium-xhigh",
+                "agy_mode": "agent",
+            },
+            "nongit",
+        )
+        self.assertFalse(rd_ng["git"]["in_git"])
+        self.assertEqual(rd_ng["git"]["commits_added"], 0)
+        self.assertEqual(rd_ng["git"]["actual_files_changed"], [])
+        tdir_ng = self._create_task(
+            "t-att-ng",
+            "remote:cloud-1:t-att-ng",
+            title="Remote Non-Git",
+            execution_target="cloud-1",
+            extra_meta={"remote_task_dir": "/tmp/rem-ng"},
+        )
+        meta_ng = swarmer.read_json(tdir_ng / "meta.json")
+        with mock.patch.object(
+            swarmer_remote,
+            "_ssh_python",
+            return_value={"done": True, "running": False, "remote_done": rd_ng, "log_tail": ""},
+        ):
+            rc_ng, rep_ng = swarmer_remote.wait_remote_task(
+                meta_ng, {"ssh": "build-host"}, tdir_ng, poll=1, timeout=10
+            )
+        self.assertEqual(rc_ng, 0)
+        self.assertFalse(swarmer.read_json(tdir_ng / "DONE.json")["attestation"]["in_git"])
+        self.assertIn("Attestation: git=none | dirty=n/a", rep_ng)
+
+    def test_targets_sync_and_backward_compat(self) -> None:
+        exec_file = self.workspace / "bin" / "run.sh"
+        exec_file.parent.mkdir(parents=True)
+        exec_file.write_text("#!/bin/sh\necho v2\n", encoding="utf-8")
+        exec_file.chmod(0o755)
+        data_file = self.workspace / "cfg.json"
+        data_file.write_text('{"k": "v"}\n', encoding="utf-8")
+        data_file.chmod(0o644)
+
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps(
+                {
+                    "targets": {
+                        "cloud-1": {
+                            "ssh": "build-host",
+                            "remote_cwd": str(self.remote_dir),
+                            "sync_files": ["bin/run.sh", "cfg.json"],
+                        },
+                        "sync": {
+                            "ssh": "sync-host",
+                            "remote_cwd": str(self.remote_dir),
+                            "sync_files": ["cfg.json"],
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Bridge _ssh_python directly to real probe/sync scripts on self.remote_dir
+        def local_ssh(ssh_host: str, script: str, payload: dict, timeout: int = 15) -> dict:
+            return self._run_remote_script(script, payload)
+
+        with mock.patch.object(swarmer_remote, "_ssh_python", side_effect=local_ssh):
+            # Backward compat: targets, targets --target, targets --cwd X --target Y, targets --target sync
+            rc_t0, out_t0, err_t0 = _run_cli(["targets", "--cwd", str(self.workspace)])
+            self.assertEqual(rc_t0, 0, msg=err_t0)
+            self.assertEqual(json.loads(out_t0)["targets_count"], 2)
+
+            rc_t1, out_t1, err_t1 = _run_cli(
+                ["targets", "--cwd", str(self.workspace), "--target", "cloud-1"]
+            )
+            self.assertEqual(rc_t1, 0, msg=err_t1)
+            self.assertEqual(json.loads(out_t1)["targets"][0]["target"], "cloud-1")
+
+            rc_ts, out_ts, err_ts = _run_cli(
+                ["targets", "--target", "sync", "--cwd", str(self.workspace)]
+            )
+            self.assertEqual(rc_ts, 0, msg=err_ts)
+            self.assertEqual(json.loads(out_ts)["targets"][0]["target"], "sync")
+
+            # --dry-run reports would_sync without writing remotely
+            rc_dry, out_dry, err_dry = _run_cli(
+                ["targets", "sync", "cloud-1", "--dry-run", "--cwd", str(self.workspace)]
+            )
+            self.assertEqual(rc_dry, 0, msg=err_dry)
+            dry = json.loads(out_dry)
+            self.assertTrue(dry["ok"])
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(dry["target"], "cloud-1")
+            self.assertEqual(sorted(dry["would_sync"]), ["bin/run.sh", "cfg.json"])
+            self.assertEqual(dry["synced"], [])
+            self.assertFalse((self.remote_dir / "bin" / "run.sh").exists())
+
+            # --cwd before `sync` also works cleanly
+            rc_cwd_pre, out_cwd_pre, _ = _run_cli(
+                ["targets", "--cwd", str(self.workspace), "sync", "cloud-1", "--dry-run"]
+            )
+            self.assertEqual(rc_cwd_pre, 0)
+            self.assertEqual(len(json.loads(out_cwd_pre)["would_sync"]), 2)
+
+            # Actual sync: atomic push + exec mode preservation + SHA-256 verification
+            rc_sy, out_sy, err_sy = _run_cli(
+                ["targets", "sync", "cloud-1", "--cwd", str(self.workspace)]
+            )
+            self.assertEqual(rc_sy, 0, msg=err_sy)
+            sy = json.loads(out_sy)
+            self.assertTrue(sy["ok"])
+            self.assertEqual(sorted(sy["synced"]), ["bin/run.sh", "cfg.json"])
+            rem_exec = self.remote_dir / "bin" / "run.sh"
+            rem_cfg = self.remote_dir / "cfg.json"
+            self.assertEqual(rem_exec.read_bytes(), exec_file.read_bytes())
+            self.assertEqual(rem_cfg.read_bytes(), data_file.read_bytes())
+            self.assertEqual(rem_exec.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(rem_cfg.stat().st_mode & 0o777, 0o644)
+
+            # Re-running sync reports in_sync
+            rc_sy2, out_sy2, _ = _run_cli(
+                ["targets", "sync", "cloud-1", "--cwd", str(self.workspace)]
+            )
+            self.assertEqual(rc_sy2, 0)
+            sy2 = json.loads(out_sy2)
+            self.assertEqual(sy2["synced"], [])
+            self.assertEqual(sorted(sy2["in_sync"]), ["bin/run.sh", "cfg.json"])
+
+            # Missing local file -> exit 1
+            rc_ms, out_ms, _ = _run_cli(
+                [
+                    "targets",
+                    "sync",
+                    "cloud-1",
+                    "--files",
+                    "cfg.json,missing.txt",
+                    "--cwd",
+                    str(self.workspace),
+                ]
+            )
+            self.assertEqual(rc_ms, 1)
+            ms = json.loads(out_ms)
+            self.assertFalse(ms["ok"])
+            self.assertEqual(ms["missing_local"], ["missing.txt"])
+
+        # Path traversal rejection: invalid paths never reach _ssh_python
+        outside_secret = self.root / "outside.txt"
+        outside_secret.write_text("secret\n", encoding="utf-8")
+        symlink_escape = self.workspace / "escape.txt"
+        symlink_escape.symlink_to(outside_secret)
+        with mock.patch.object(
+            swarmer_remote,
+            "_ssh_python",
+            side_effect=AssertionError("invalid paths must never invoke SSH"),
+        ):
+            rc_trav, out_trav, _ = _run_cli(
+                [
+                    "targets",
+                    "sync",
+                    "cloud-1",
+                    "--files",
+                    "../outside.txt,/etc/passwd,escape.txt",
+                    "--cwd",
+                    str(self.workspace),
+                ]
+            )
+        self.assertEqual(rc_trav, 1)
+        trav = json.loads(out_trav)
+        self.assertFalse(trav["ok"])
+        self.assertEqual(len(trav["errors"]), 3)
+
+    def test_pull_artifacts_wait_auto_pull_and_no_pull(self) -> None:
+        # Prepare remote artifacts (regular, exec, oversized, directory, symlink escape)
+        (self.remote_dir / "reports").mkdir(parents=True)
+        rep_bin = self.remote_dir / "reports" / "summary.txt"
+        rep_bin.write_text("remote summary payload\n", encoding="utf-8")
+        rep_bin.chmod(0o644)
+        rep_exec = self.remote_dir / "reports" / "helper.sh"
+        rep_exec.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        rep_exec.chmod(0o755)
+        big_file = self.remote_dir / "reports" / "big.bin"
+        big_file.write_bytes(b"x" * 2048)
+        sub_dir = self.remote_dir / "reports" / "adir"
+        sub_dir.mkdir()
+        outside = self.root / "rem_outside.txt"
+        outside.write_text("nope\n", encoding="utf-8")
+        rem_sym = self.remote_dir / "reports" / "sym.txt"
+        rem_sym.symlink_to(outside)
+
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps(
+                {
+                    "targets": {
+                        "cloud-1": {
+                            "ssh": "build-host",
+                            "remote_cwd": str(self.remote_dir),
+                            "pull_artifacts": ["reports/summary.txt", "reports/helper.sh"],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def ssh_pull_dispatch(ssh_host: str, script: str, payload: dict, timeout: int = 15) -> dict:
+            if "artifacts" in payload:
+                return self._run_remote_script(script, payload)
+            return {
+                "done": True,
+                "running": False,
+                "remote_done": {
+                    "returncode": 0,
+                    "status": "ok",
+                    "summary": "Remote artifacts ready",
+                    "elapsed_seconds": 2.0,
+                },
+                "log_tail": "",
+            }
+
+        # 1. wait --no-pull opts out of auto-pull
+        tdir_np = self._create_task(
+            "t-pull-no",
+            "remote:cloud-1:t-pull-no",
+            title="No pull task",
+            execution_target="cloud-1",
+            extra_meta={"remote_task_dir": "/tmp/rnp"},
+        )
+        with mock.patch.object(swarmer_remote, "_ssh_python", side_effect=ssh_pull_dispatch):
+            rc_np, _, err_np = _run_cli(["wait", "t-pull-no", "--poll", "1", "--no-pull"])
+        self.assertEqual(rc_np, 0, msg=err_np)
+        self.assertFalse((self.workspace / "reports" / "summary.txt").exists())
+        self.assertNotIn("pulled_artifacts", swarmer.read_json(tdir_np / "DONE.json"))
+
+        # 2. Single wait auto-pulls artifacts, preserves modes, and records report.md / DONE.json
+        tdir_yes = self._create_task(
+            "t-pull-yes",
+            "remote:cloud-1:t-pull-yes",
+            title="Auto pull task",
+            execution_target="cloud-1",
+            extra_meta={"remote_task_dir": "/tmp/ryes"},
+        )
+        with mock.patch.object(swarmer_remote, "_ssh_python", side_effect=ssh_pull_dispatch):
+            rc_y, out_y, err_y = _run_cli(["wait", "t-pull-yes", "--poll", "1"])
+        self.assertEqual(rc_y, 0, msg=err_y)
+        self.assertEqual((self.workspace / "reports" / "summary.txt").read_bytes(), rep_bin.read_bytes())
+        self.assertEqual((self.workspace / "reports" / "helper.sh").stat().st_mode & 0o777, 0o755)
+        done_y = swarmer.read_json(tdir_yes / "DONE.json")
+        self.assertTrue(done_y["pulled_artifacts"]["ok"])
+        self.assertEqual(len(done_y["pulled_artifacts"]["pulled"]), 2)
+        self.assertIn("### Pulled Artifacts", out_y)
+
+        # 3. Direct pull_remote_artifacts: path traversal, remote symlink escape, oversized, missing, dir
+        with mock.patch.object(
+            swarmer_remote,
+            "_ssh_python",
+            side_effect=lambda h, s, p, timeout=15: self._run_remote_script(s, p),
+        ):
+            res_p = swarmer_remote.pull_remote_artifacts(
+                {"ssh": "build-host", "remote_cwd": str(self.remote_dir)},
+                self.workspace,
+                [
+                    "reports/big.bin",
+                    "reports/missing.bin",
+                    "reports/adir",
+                    "reports/sym.txt",
+                    "../rem_outside.txt",
+                    "/etc/hosts",
+                ],
+                max_bytes=512,
+            )
+        self.assertFalse(res_p["ok"])
+        skipped_reasons = {x["file"]: x["reason"] for x in res_p["skipped"]}
+        self.assertIn("exceeds max_bytes", skipped_reasons["reports/big.bin"])
+        self.assertEqual(skipped_reasons["reports/missing.bin"], "missing")
+        self.assertEqual(skipped_reasons["reports/adir"], "not_a_regular_file")
+        err_files = {x["file"] for x in res_p["errors"]}
+        self.assertIn("reports/sym.txt", err_files)
+        self.assertIn("../rem_outside.txt", err_files)
+        self.assertIn("/etc/hosts", err_files)
+        self.assertFalse((self.workspace / "reports" / "big.bin").exists())
+
+        # 4. Multi-task wait respects --no-pull as well
+        self._create_task(
+            "t-mw-np1",
+            "remote:cloud-1:t-mw-np1",
+            title="Multi no pull 1",
+            execution_target="cloud-1",
+            extra_meta={"remote_task_dir": "/tmp/rmnp1"},
+        )
+        tdir_np2 = self._create_task(
+            "t-mw-np2",
+            "remote:cloud-1:t-mw-np2",
+            title="Multi no pull 2",
+            execution_target="cloud-1",
+            extra_meta={"remote_task_dir": "/tmp/rmnp2"},
+        )
+        (self.workspace / "reports" / "summary.txt").unlink()
+        with mock.patch.object(swarmer_remote, "_ssh_python", side_effect=ssh_pull_dispatch):
+            rc_mnp, _, err_mnp = _run_cli(
+                ["wait", "t-mw-np1", "t-mw-np2", "--poll", "1", "--no-pull"]
+            )
+        self.assertEqual(rc_mnp, 0, msg=err_mnp)
+        self.assertFalse((self.workspace / "reports" / "summary.txt").exists())
+        self.assertNotIn("pulled_artifacts", swarmer.read_json(tdir_np2 / "DONE.json"))
+
+    def test_live_remote_inspect(self) -> None:
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps({"targets": {"cloud-1": {"ssh": "build-host", "remote_cwd": str(self.remote_dir)}}}),
+            encoding="utf-8",
+        )
+        tdir = self._create_task(
+            "t-ins-rem",
+            "remote:cloud-1:t-ins-rem",
+            title="Remote inspect",
+            execution_target="cloud-1",
+            extra_meta={"remote_pid": 9001, "remote_task_dir": "/tmp/rins"},
+        )
+        with mock.patch.object(
+            swarmer,
+            "poll_remote_task",
+            return_value={"running": True, "done": False, "remote_done": None, "log_tail": "line 1\nline 2"},
+        ) as poll_mock:
+            rc, out, err = _run_cli(["inspect", "t-ins-rem"])
+        self.assertEqual(rc, 0, msg=err)
+        poll_mock.assert_called_once()
+        data = json.loads(out)
+        self.assertTrue(data["live"]["running"])
+        self.assertFalse(data["live"]["done"])
+        self.assertEqual(data["live"]["log_tail"], "line 1\nline 2")
+
+        # SSH error surfaced cleanly inside live["error"]
+        with mock.patch.object(
+            swarmer, "poll_remote_task", side_effect=RuntimeError("ssh connection refused")
+        ):
+            rc_err, out_err, _ = _run_cli(["inspect", "t-ins-rem"])
+        self.assertEqual(rc_err, 0)
+        self.assertIn("ssh connection refused", json.loads(out_err)["live"]["error"])
+
+        # Finished task skips poll_remote_task
+        swarmer.atomic_write_json(tdir / "DONE.json", {"status": "ok"})
+        with mock.patch.object(
+            swarmer, "poll_remote_task", side_effect=AssertionError("should not poll finished task")
+        ):
+            rc_done, out_done, _ = _run_cli(["inspect", "t-ins-rem"])
+        self.assertEqual(rc_done, 0)
+        self.assertEqual(json.loads(out_done)["done"]["status"], "ok")
+
+    def test_bootstrap_digest_markdown_and_json(self) -> None:
+        repo = self.workspace
+        _init_git_repo(repo)
+        (repo / ".swarmer.json").write_text(
+            json.dumps({"default_model": "helium-xhigh", "auto_archive": "ok", "auto_archive_keep_last": 5}),
+            encoding="utf-8",
+        )
+        swarmer_common.pin_invariant("proj-wave2", "Never push directly to main")
+        for i in range(1, 8):
+            swarmer_common.append_memory_entry("proj-wave2", f"- [2027-01-0{i}] Decision number {i}")
+        swarmer_common.record_model_cooldown("gemini-helium-xhigh", 240, reason="quota_429")
+
+        # Create 1 active task and 3 completed uncleaned worktrees (1 unmerged branch)
+        wt_unmerged = self.root / "wt_unmerged"
+        _git(repo, "worktree", "add", "-b", "swarmer/unmerged-br", str(wt_unmerged))
+        (wt_unmerged / "u.txt").write_text("unmerged work\n", encoding="utf-8")
+        _git(wt_unmerged, "add", "u.txt")
+        _git(wt_unmerged, "commit", "-m", "unmerged commit")
+        self._create_task(
+            "t-bs-fin1",
+            "c-bs-fin1",
+            title="Unmerged finished",
+            created_ts=time.time() - 10,
+            extra_meta={
+                "git_repo_root": str(repo),
+                "worktree_path": str(wt_unmerged),
+                "worktree_branch": "swarmer/unmerged-br",
+                "base_sha": _git(repo, "rev-parse", "HEAD"),
+            },
+        )
+        swarmer.atomic_write_json(self.state_dir / "tasks" / "t-bs-fin1" / "DONE.json", {"status": "ok"})
+
+        for idx in (2, 3):
+            wt_dir = self.root / f"wt_done_{idx}"
+            wt_dir.mkdir()
+            (wt_dir / "blob.bin").write_bytes(b"a" * 1024)
+            tid = f"t-bs-fin{idx}"
+            self._create_task(
+                tid,
+                f"c-bs-fin{idx}",
+                title=f"Finished {idx}",
+                created_ts=time.time() - (20 * idx),
+                extra_meta={"worktree_path": str(wt_dir)},
+            )
+            swarmer.atomic_write_json(self.state_dir / "tasks" / tid / "DONE.json", {"status": "ok"})
+
+        self._create_task("t-bs-act", "c-bs-act", title="Active task", created_ts=time.time())
+
+        rc_md, out_md, err_md = _run_cli(["bootstrap", "--cwd", str(repo)])
+        self.assertEqual(rc_md, 0, msg=err_md)
+        lines = out_md.splitlines()
+        self.assertLessEqual(len(lines), 45)
+        self.assertIn("Never push directly to main", out_md)
+        self.assertIn("Decision number 7", out_md)
+        self.assertIn("Decision number 3", out_md)
+        self.assertNotIn("Decision number 2", out_md)
+        self.assertIn("conversation://c-bs-act", out_md)
+        self.assertIn("conversation://c-bs-fin1", out_md)
+        self.assertIn("unmerged: `swarmer/unmerged-br`", out_md)
+        self.assertIn("gemini-helium-xhigh", out_md)
+        self.assertIn("WARN", out_md)
+
+        rc_js, out_js, err_js = _run_cli(["bootstrap", "--json", "--limit", "3", "--cwd", str(repo)])
+        self.assertEqual(rc_js, 0, msg=err_js)
+        js = json.loads(out_js)
+        self.assertEqual(len(js["memory_entries"]), 3)
+        self.assertEqual(len(js["recent_tasks"]), 3)
+        self.assertEqual(js["effective_config"]["default_model"], "gemini-helium-xhigh")
+        self.assertEqual(js["worktree_hygiene"]["uncleaned_count"], 3)
+        self.assertIsNotNone(js["worktree_hygiene"]["warning"])
+
+    def test_init_detection_dry_run_force_and_gate(self) -> None:
+        # 1. Single nested git repo with unittest files
+        outer_one = self.root / "outer_one"
+        inner_one = outer_one / "app"
+        _init_git_repo(inner_one)
+        (inner_one / "tests").mkdir()
+        (inner_one / "tests" / "test_app.py").write_text("import unittest\n", encoding="utf-8")
+
+        rc_dry, out_dry, err_dry = _run_cli(["init", "--dry-run", "--cwd", str(outer_one)])
+        self.assertEqual(rc_dry, 0, msg=err_dry)
+        dry = json.loads(out_dry)
+        self.assertEqual(dry["git_repo"], "app")
+        self.assertEqual(dry["detected_test_cmd"], "python3 -m unittest discover -s tests -v")
+        self.assertNotIn("complete_gate_cmd", dry["config"])
+        self.assertFalse((outer_one / ".swarmer.json").exists())
+
+        rc_w, out_w, err_w = _run_cli(["init", "--with-gate", "--cwd", str(outer_one)])
+        self.assertEqual(rc_w, 0, msg=err_w)
+        wrote = json.loads(out_w)
+        self.assertTrue(wrote["written"])
+        cfg_file = outer_one / ".swarmer.json"
+        self.assertTrue(cfg_file.exists())
+        saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["git_repo"], "app")
+        self.assertEqual(saved["complete_gate_cmd"], "python3 -m unittest discover -s tests -v")
+
+        # Refuse overwrite without --force -> exit 2
+        rc_ref, out_ref, _ = _run_cli(["init", "--cwd", str(outer_one)])
+        self.assertEqual(rc_ref, 2)
+        self.assertEqual(json.loads(out_ref)["exit_code"], 2)
+
+        # --force overwrites -> exit 0
+        rc_frc, out_frc, _ = _run_cli(["init", "--force", "--cwd", str(outer_one)])
+        self.assertEqual(rc_frc, 0)
+        self.assertTrue(json.loads(out_frc)["overwritten"])
+        self.assertNotIn("complete_gate_cmd", json.loads(cfg_file.read_text(encoding="utf-8")))
+
+        # 2. Multiple nested git repos -> candidates listed, git_repo not guessed
+        outer_multi = self.root / "outer_multi"
+        _init_git_repo(outer_multi / "svc_a")
+        _init_git_repo(outer_multi / "svc_b")
+        rc_m, out_m, _ = _run_cli(["init", "--dry-run", "--cwd", str(outer_multi)])
+        self.assertEqual(rc_m, 0)
+        multi = json.loads(out_m)
+        self.assertIsNone(multi["git_repo"])
+        self.assertEqual(multi["git_repo_candidates"], ["svc_a", "svc_b"])
+
+        # 3. Other ecosystem test detectors (pytest, cargo, npm, go)
+        for dirname, marker, expected_cmd in (
+            ("py_dir", "pytest.ini", "pytest"),
+            ("rs_dir", "Cargo.toml", "cargo test"),
+            ("js_dir", "package.json", "npm test"),
+            ("go_dir", "go.mod", "go test ./..."),
+        ):
+            d = self.root / dirname
+            _init_git_repo(d)
+            (d / marker).write_text("{}\n" if marker.endswith(".json") else "", encoding="utf-8")
+            rc_e, out_e, _ = _run_cli(["init", "--dry-run", "--with-gate", "--cwd", str(d)])
+            self.assertEqual(rc_e, 0)
+            self.assertEqual(json.loads(out_e)["detected_test_cmd"], expected_cmd)
+
+    def test_doctor_healthy_skipped_broken_hygiene_and_all_targets(self) -> None:
+        # 1. Healthy outside Antigravity/CI: agy_validate and conversation_rpc skipped
+        clean_env = {
+            k: v for k, v in os.environ.items() if k not in ("ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN")
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with mock.patch("swarmer_ops.shutil.which", side_effect=lambda name: None if name == "agy" else "/usr/bin/git"):
+                rc_d, out_d, err_d = _run_cli(["doctor", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_d, 0, msg=err_d)
+        doc = json.loads(out_d)
+        self.assertTrue(doc["healthy"])
+        checks = {c["name"]: c for c in doc["checks"]}
+        self.assertEqual(checks["agy_validate"]["status"], "skipped")
+        self.assertEqual(checks["conversation_rpc"]["status"], "skipped")
+
+        # 2. Broken/missing plugin files -> healthy False, exit 1
+        broken_plugin = self.root / "broken_plugin"
+        broken_plugin.mkdir()
+        res_bad = swarmer.run_doctor(broken_plugin, cwd=self.workspace)
+        self.assertFalse(res_bad["healthy"])
+        self.assertEqual(res_bad["exit_code"], 1)
+
+        # 3. Worktree hygiene warning when >= 3 uncleaned worktrees (still healthy!)
+        for idx in range(3):
+            wt = self.root / f"hyg_wt_{idx}"
+            wt.mkdir()
+            (wt / "f.bin").write_bytes(b"z" * 2048)
+            tid = f"t-doc-wt-{idx}"
+            self._create_task(tid, f"c-doc-wt-{idx}", extra_meta={"worktree_path": str(wt)})
+            swarmer.atomic_write_json(self.state_dir / "tasks" / tid / "DONE.json", {"status": "ok"})
+
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            rc_h, out_h, _ = _run_cli(["doctor", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_h, 0)
+        doc_h = json.loads(out_h)
+        self.assertTrue(doc_h["healthy"])
+        checks_h = {c["name"]: c for c in doc_h["checks"]}
+        self.assertEqual(checks_h["worktree_hygiene"]["status"], "warn")
+        self.assertTrue(doc_h["warnings"])
+
+        # 4. --all-targets probes configured targets via probe_target
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps({"targets": {"cloud-1": {"ssh": "build-host", "remote_cwd": "~/proj"}}}),
+            encoding="utf-8",
+        )
+        fake_probe = {
+            "target": "cloud-1",
+            "reachable": True,
+            "preflight_ok": True,
+            "drifted_files": ["a.py"],
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with mock.patch.object(swarmer, "probe_target", return_value=fake_probe) as p_mock:
+                rc_at, out_at, _ = _run_cli(["doctor", "--all-targets", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_at, 0)
+        p_mock.assert_called_once()
+        checks_at = {c["name"]: c for c in json.loads(out_at)["checks"]}
+        self.assertEqual(checks_at["remote_targets"]["status"], "warn")
+        self.assertIn("a.py", checks_at["remote_targets"]["detail"])
+
+    def test_stats_filters_telemetry_and_status_hygiene(self) -> None:
+        now = time.time()
+        # Recent tasks in proj-wave2
+        t1 = self._create_task("t-st-1", "c-st-1", mode="swarm", model="gemini-helium-xhigh", created_ts=now - 60)
+        swarmer.atomic_write_json(
+            t1 / "DONE.json",
+            {
+                "status": "ok",
+                "elapsed_seconds": 10.0,
+                "tokens": {
+                    "total_input_tokens": 100,
+                    "total_cache_read_tokens": 500,
+                    "total_output_tokens": 50,
+                    "total_compactions": 1,
+                    "max_context_tokens": 12000,
+                },
+            },
+        )
+        t2 = self._create_task(
+            "t-st-2",
+            "c-st-2",
+            mode="single",
+            model="gemini-4-neon-xhigh",
+            execution_target="cloud-1",
+            created_ts=now - 120,
+        )
+        swarmer.atomic_write_json(
+            t2 / "DONE.json",
+            {
+                "status": "partial",
+                "duration_seconds": 20.0,
+                "tokens": {
+                    "total_input_tokens": 200,
+                    "total_cache_read_tokens": 300,
+                    "total_output_tokens": 80,
+                    "total_compactions": 2,
+                    "max_context_tokens": 18000,
+                },
+            },
+        )
+        t3 = self._create_task("t-st-3", "c-st-3", mode="single", created_ts=now - 180)
+        swarmer.atomic_write_json(
+            t3 / "STOPPED.json",
+            {"error_class": "quota_429", "elapsed_seconds": 60.0},
+        )
+        self._create_task("t-st-4", "c-st-4", mode="single", created_ts=now - 30)
+
+        # Old task (> 30 days) in proj-wave2
+        t_old = self._create_task("t-st-old", "c-st-old", mode="swarm", created_ts=now - 40 * 86400)
+        swarmer.atomic_write_json(t_old / "DONE.json", {"status": "ok", "elapsed_seconds": 30.0})
+
+        # Other project task
+        t_other = self._create_task(
+            "t-st-other",
+            "c-st-other",
+            project_key="proj-other",
+            project_id="proj-other",
+            created_ts=now - 15,
+        )
+        swarmer.atomic_write_json(t_other / "DONE.json", {"status": "ok", "elapsed_seconds": 5.0})
+
+        # Add 3 uncleaned completed worktrees for hygiene check
+        for idx, tid in enumerate(("t-st-1", "t-st-2", "t-st-3")):
+            wt = self.root / f"st_wt_{idx}"
+            wt.mkdir()
+            (wt / "d.bin").write_bytes(b"q" * 1024)
+            m = swarmer.read_json(self.state_dir / "tasks" / tid / "meta.json")
+            m["worktree_path"] = str(wt)
+            swarmer.atomic_write_json(self.state_dir / "tasks" / tid / "meta.json", m)
+
+        # All-time project stats
+        rc, out, err = _run_cli(["stats", "--cwd", str(self.workspace)])
+        self.assertEqual(rc, 0, msg=err)
+        st = json.loads(out)
+        self.assertEqual(st["total"], 5)
+        self.assertEqual(st["done_ok"], 2)
+        self.assertEqual(st["done_partial"], 1)
+        self.assertEqual(st["stopped"], 1)
+        self.assertEqual(st["running"], 1)
+        self.assertEqual(st["finished"], 4)
+        self.assertEqual(st["success_rate_pct"], 50.0)
+        self.assertEqual(st["by_error_class"], {"quota_429": 1})
+        self.assertEqual(st["by_target"]["cloud-1"], 1)
+        self.assertEqual(st["duration_seconds"]["avg"], 30.0)
+        self.assertEqual(st["duration_seconds"]["median"], 25.0)
+        self.assertEqual(st["duration_seconds"]["max"], 60.0)
+        self.assertEqual(st["total_input_tokens"], 300)
+        self.assertEqual(st["total_cache_read_tokens"], 800)
+        self.assertEqual(st["total_output_tokens"], 130)
+        self.assertEqual(st["total_compactions"], 3)
+        self.assertEqual(st["max_peak_context_tokens"], 18000)
+        self.assertEqual(st["worktree_hygiene"]["uncleaned_count"], 3)
+        self.assertIsNotNone(st["worktree_hygiene"]["warning"])
+
+        # --days 7 excludes t-st-old
+        rc_7, out_7, _ = _run_cli(["stats", "--days", "7", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_7, 0)
+        self.assertEqual(json.loads(out_7)["total"], 4)
+
+        # --all-projects includes proj-other
+        rc_ap, out_ap, _ = _run_cli(["stats", "--all-projects", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_ap, 0)
+        self.assertEqual(json.loads(out_ap)["total"], 6)
+
+        # status attaches lightweight worktree_hygiene
+        with mock.patch.object(
+            swarmer,
+            "conversation_rpc",
+            return_value={"state": {"runState": "RUN_STATE_RUNNING"}, "conversations": []},
+        ):
+            rc_s, out_s, err_s = _run_cli(["status", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_s, 0, msg=err_s)
+        hyg = json.loads(out_s)["worktree_hygiene"]
+        self.assertEqual(set(hyg.keys()), {"uncleaned_count", "uncleaned_mb", "warning"})
+        self.assertEqual(hyg["uncleaned_count"], 3)
+        self.assertIsNotNone(hyg["warning"])
+
+    def test_ci_workflow_and_plugin_manifest_v13(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        plugin = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(plugin["version"], "1.3.0")
+
+        ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertNotIn("\t", ci_text)
+        for token in (
+            "on:",
+            "push:",
+            "pull_request:",
+            "permissions:",
+            "jobs:",
+            "ubuntu-latest",
+            "actions/checkout@v4",
+            "actions/setup-python@v5",
+            '"3.10"',
+            '"3.12"',
+            "python3 -m py_compile scripts/*.py tests/*.py",
+            "python3 -m unittest discover -s tests -v",
+            "python3 scripts/swarmer.py doctor --cwd .",
+            "stdlib_module_names",
+        ):
+            self.assertIn(token, ci_text)
+
+        # Verify help exits cleanly for both `targets` and `targets sync`
+        for help_argv in (["targets", "--help"], ["targets", "sync", "--help"]):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    swarmer.main(help_argv)
+            self.assertEqual(ctx.exception.code, 0)
+
+    def test_wave2_verifier_regressions(self) -> None:
+        # (a) Remote cancel race on rc==0 (wait_remote_task & _poll_remote_once) + _ssh_python option injection
+        tdir_wrc = self._create_task(
+            "t-wrc-mid",
+            "remote:cloud-1:t-wrc-mid",
+            title="Mid-poll cancel rc=0",
+            execution_target="cloud-1",
+            extra_meta={"remote_task_dir": "/tmp/rwrc1"},
+        )
+        meta_wrc = swarmer.read_json(tdir_wrc / "meta.json")
+
+        def cancel_during_poll(ssh_host: str, script: str, payload: dict, timeout: int = 15) -> dict:
+            swarmer.atomic_write_json(
+                tdir_wrc / "STOPPED.json",
+                {"task_id": "t-wrc-mid", "reason": "user_cancelled", "error_class": "cancelled"},
+            )
+            return {
+                "done": True,
+                "running": False,
+                "remote_done": {"returncode": 0, "status": "ok", "summary": "done"},
+                "log_tail": "",
+            }
+
+        with mock.patch.object(swarmer_remote, "_ssh_python", side_effect=cancel_during_poll):
+            with mock.patch.object(
+                swarmer_remote,
+                "finalize_remote_done",
+                side_effect=AssertionError("must not finalize after mid-poll cancel"),
+            ):
+                rc_wrc, msg_wrc = swarmer_remote.wait_remote_task(
+                    meta_wrc,
+                    {"ssh": "build-host", "pull_artifacts": ["a.txt"]},
+                    tdir_wrc,
+                    poll=1,
+                    timeout=5,
+                )
+        self.assertEqual(rc_wrc, 4)
+        self.assertIn("cancelled", msg_wrc)
+        self.assertFalse((tdir_wrc / "DONE.json").exists())
+        self.assertEqual(swarmer.read_json(tdir_wrc / "STOPPED.json")["error_class"], "cancelled")
+
+        # Cancel arriving during finalize_remote_done in both wait_remote_task and _poll_remote_once
+        tdir_wrc2 = self._create_task(
+            "t-wrc-fin",
+            "remote:cloud-1:t-wrc-fin",
+            title="Finalize cancel rc=0",
+            execution_target="cloud-1",
+            extra_meta={"remote_task_dir": "/tmp/rwrc2"},
+        )
+        meta_wrc2 = swarmer.read_json(tdir_wrc2 / "meta.json")
+
+        def cancel_in_finalize(*args, **kwargs):
+            swarmer.atomic_write_json(
+                tdir_wrc2 / "STOPPED.json",
+                {"task_id": "t-wrc-fin", "reason": "user_cancelled", "error_class": "cancelled"},
+            )
+            return {"status": "ok"}, "ok\n"
+
+        with mock.patch.object(
+            swarmer_remote,
+            "_ssh_python",
+            return_value={
+                "done": True,
+                "running": False,
+                "remote_done": {"returncode": 0, "status": "ok", "summary": "done"},
+                "log_tail": "",
+            },
+        ):
+            with mock.patch.object(swarmer_remote, "finalize_remote_done", side_effect=cancel_in_finalize):
+                rc_wrc2, msg_wrc2 = swarmer_remote.wait_remote_task(
+                    meta_wrc2, {"ssh": "build-host"}, tdir_wrc2, poll=1, timeout=5
+                )
+        self.assertEqual(rc_wrc2, 4)
+        self.assertIn("cancelled", msg_wrc2)
+        self.assertFalse((tdir_wrc2 / "DONE.json").exists())
+
+        tdir_pro = self._create_task(
+            "t-pro-fin",
+            "remote:cloud-1:t-pro-fin",
+            title="Multi-poll finalize cancel rc=0",
+            execution_target="cloud-1",
+            extra_meta={"remote_task_dir": "/tmp/rpro"},
+        )
+        meta_pro = swarmer.read_json(tdir_pro / "meta.json")
+
+        def cancel_in_pro_finalize(*args, **kwargs):
+            swarmer.atomic_write_json(
+                tdir_pro / "STOPPED.json",
+                {"task_id": "t-pro-fin", "reason": "user_cancelled", "error_class": "cancelled"},
+            )
+            return {"status": "ok"}, "ok\n"
+
+        with mock.patch.object(
+            swarmer,
+            "poll_remote_task",
+            return_value={
+                "done": True,
+                "running": False,
+                "remote_done": {"returncode": 0, "status": "ok", "summary": "done"},
+                "log_tail": "",
+            },
+        ):
+            with mock.patch.object(swarmer, "finalize_remote_done", side_effect=cancel_in_pro_finalize):
+                rc_pro, msg_pro = swarmer._poll_remote_once(tdir_pro, meta_pro, {"ssh": "build-host"})
+        self.assertEqual(rc_pro, 4)
+        self.assertIn("cancelled", msg_pro)
+        self.assertFalse((tdir_pro / "DONE.json").exists())
+
+        # _ssh_python rejects leading-dash and whitespace hosts, and inserts "--" before ssh_host
+        with mock.patch("subprocess.run") as run_mock:
+            for bad_host in ("-oProxyCommand=id", "host name", "-bad"):
+                with self.assertRaises((ValueError, RuntimeError)):
+                    swarmer_remote._ssh_python(bad_host, "print('{}')", {})
+            run_mock.assert_not_called()
+            run_mock.return_value = mock.Mock(returncode=0, stdout='{"ok": true}', stderr="")
+            self.assertEqual(swarmer_remote._ssh_python("build-host", "print('{}')", {}), {"ok": True})
+            ssh_cmd = run_mock.call_args[0][0]
+            self.assertIn("--", ssh_cmd)
+            self.assertEqual(ssh_cmd[ssh_cmd.index("--") + 1], "build-host")
+
+        # (b) Remote symlink escape on sync, local symlink escape on pull, validate_safe_rel_path edge cases
+        for bad_rel in ("", "   ", "a\\b", "a\x00b", "C:foo", ".", "dir/", "../x", "/abs"):
+            with self.assertRaises(ValueError, msg=f"should reject {bad_rel!r}"):
+                swarmer_remote.validate_safe_rel_path(bad_rel)
+
+        local_src = self.workspace / "payload.txt"
+        local_src.write_text("new content\n", encoding="utf-8")
+        rem_outside = self.root / "rem_sync_outside.txt"
+        rem_outside.write_text("preserve me\n", encoding="utf-8")
+        (self.remote_dir / "payload.txt").symlink_to(rem_outside)
+        with mock.patch.object(
+            swarmer_remote,
+            "_ssh_python",
+            side_effect=lambda h, s, p, timeout=15: self._run_remote_script(s, p),
+        ):
+            sync_esc = swarmer_remote.sync_target_files(
+                {"ssh": "build-host", "remote_cwd": str(self.remote_dir)},
+                self.workspace,
+                files=["payload.txt"],
+                target_name="cloud-1",
+            )
+        self.assertFalse(sync_esc["ok"])
+        self.assertTrue(sync_esc["errors"])
+        self.assertEqual(rem_outside.read_text(encoding="utf-8"), "preserve me\n")
+
+        rem_good = self.remote_dir / "art.txt"
+        rem_good.write_text("remote art\n", encoding="utf-8")
+        loc_outside = self.root / "loc_pull_outside.txt"
+        loc_outside.write_text("keep local\n", encoding="utf-8")
+        (self.workspace / "art.txt").symlink_to(loc_outside)
+        with mock.patch.object(
+            swarmer_remote,
+            "_ssh_python",
+            side_effect=lambda h, s, p, timeout=15: self._run_remote_script(s, p),
+        ):
+            pull_esc = swarmer_remote.pull_remote_artifacts(
+                {"ssh": "build-host", "remote_cwd": str(self.remote_dir)},
+                self.workspace,
+                ["art.txt"],
+            )
+        self.assertFalse(pull_esc["ok"])
+        self.assertTrue(pull_esc["errors"])
+        self.assertEqual(loc_outside.read_text(encoding="utf-8"), "keep local\n")
+
+        # (c) Non-empty remote_git_repo (nested remote git repo) in _REMOTE_WRAPPER_CODE
+        nested_parent = self.root / "rem_parent_nongit"
+        nested_svc = nested_parent / "nested_svc"
+        nested_base = _init_git_repo(nested_svc)
+        agy_nested = self._make_fake_agy(
+            f"""
+import json, subprocess
+from pathlib import Path
+repo = Path({str(nested_svc)!r})
+(repo / "svc.py").write_text("ok = True\\n", encoding="utf-8")
+subprocess.run(["git", "-C", str(repo), "add", "svc.py"], check=True)
+subprocess.run(["git", "-C", str(repo), "commit", "-m", "add svc.py"], check=True, capture_output=True)
+print(json.dumps({{"conversation_id": "rem-nested", "result": "nested committed"}}))
+"""
+        )
+        rd_nested = self._run_wrapper(
+            {
+                "remote_cwd": str(nested_parent),
+                "remote_git_repo": "nested_svc",
+                "access": "rw",
+                "agy_bin": str(agy_nested),
+                "prompt": "nested",
+                "model": "gemini-helium-xhigh",
+                "agy_mode": "agent",
+            },
+            "nested",
+        )
+        self.assertTrue(rd_nested["git"]["in_git"])
+        self.assertEqual(rd_nested["git"]["base_sha"], nested_base)
+        self.assertEqual(rd_nested["git"]["commits_added"], 1)
+        self.assertEqual(rd_nested["git"]["actual_files_changed"], ["svc.py"])
+
+        # (d) collect_worktree_hygiene dedup, active reuse skip, and mb_threshold warning
+        hyg_tasks = self.root / "hyg_tasks"
+        hyg_tasks.mkdir()
+        wt_shared = self.root / "wt_shared"
+        wt_shared.mkdir()
+        (wt_shared / "data.bin").write_bytes(b"b" * (1024 * 1024))
+        for tid, ts, marker in (("t-h1", 10.0, "STOPPED.json"), ("t-h2", 20.0, "DONE.json")):
+            td = hyg_tasks / tid
+            td.mkdir()
+            swarmer.atomic_write_json(
+                td / "meta.json",
+                {"task_id": tid, "project_key": "p-hyg", "worktree_path": str(wt_shared), "created_ts": ts},
+            )
+            swarmer.atomic_write_json(td / marker, {"status": "ok"})
+        # Deduped to 1 worktree (1.0 MB, not 2.0 MB), and mb_threshold triggers warning
+        hyg_dup = swarmer_git.collect_worktree_hygiene(
+            tasks_root=hyg_tasks, project_key_filter="p-hyg", mb_threshold=0.5
+        )
+        self.assertEqual(hyg_dup["uncleaned_count"], 1)
+        self.assertEqual(hyg_dup["uncleaned_mb"], 1.0)
+        self.assertEqual(hyg_dup["worktrees"][0]["task_id"], "t-h2")
+        self.assertIsNotNone(hyg_dup["warning"])
+        # Active reused task pointing to same worktree skips it completely
+        td_act = hyg_tasks / "t-h3-active"
+        td_act.mkdir()
+        swarmer.atomic_write_json(
+            td_act / "meta.json",
+            {"task_id": "t-h3-active", "project_key": "p-hyg", "worktree_path": str(wt_shared), "created_ts": 30.0},
+        )
+        hyg_act = swarmer_git.collect_worktree_hygiene(tasks_root=hyg_tasks, project_key_filter="p-hyg")
+        self.assertEqual(hyg_act["uncleaned_count"], 0)
+        self.assertIsNone(hyg_act["warning"])
+
+        # (e) init test detection via pyproject.toml (with/without pytest hint, fallback to unittest/None)
+        pp_yes = self.root / "pp_yes"
+        _init_git_repo(pp_yes)
+        (pp_yes / "pyproject.toml").write_text("[tool.pytest.ini_options]\ntestpaths = ['tests']\n", encoding="utf-8")
+        rc_py, out_py, _ = _run_cli(["init", "--dry-run", "--cwd", str(pp_yes)])
+        self.assertEqual(rc_py, 0)
+        self.assertEqual(json.loads(out_py)["detected_test_cmd"], "pytest")
+
+        pp_no = self.root / "pp_no"
+        _init_git_repo(pp_no)
+        (pp_no / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+        rc_pn, out_pn, _ = _run_cli(["init", "--dry-run", "--cwd", str(pp_no)])
+        self.assertEqual(rc_pn, 0)
+        self.assertIsNone(json.loads(out_pn)["detected_test_cmd"])
+
+        pp_ut = self.root / "pp_ut"
+        _init_git_repo(pp_ut)
+        (pp_ut / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+        (pp_ut / "tests").mkdir()
+        (pp_ut / "tests" / "test_demo.py").write_text("import unittest\n", encoding="utf-8")
+        rc_pu, out_pu, _ = _run_cli(["init", "--dry-run", "--cwd", str(pp_ut)])
+        self.assertEqual(rc_pu, 0)
+        self.assertEqual(json.loads(out_pu)["detected_test_cmd"], "python3 -m unittest discover -s tests -v")
+
+
 if __name__ == "__main__":
     unittest.main()

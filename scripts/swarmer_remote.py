@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Remote SSH target health/drift probing and sanctioned `agy -p --server`
-remote execution for Swarmer v1.1 (Upgrade 5)."""
+"""Remote SSH target health/drift probing, file sync, artifact pull,
+git-attested completion, and sanctioned `agy -p --server` remote execution
+for Swarmer v1.3."""
 
 from __future__ import annotations
 
@@ -8,8 +9,11 @@ import base64
 import hashlib
 import json
 import os
+import posixpath
 import re
+import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -32,13 +36,33 @@ SSH_BASE_OPTS = [
     "ServerAliveInterval=15",
 ]
 
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+DEFAULT_MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
+
 # Executed remotely via `ssh <host> python3 - <json_payload>`
 _REMOTE_PROBE_SCRIPT = r"""
-import hashlib, json, os, re, shutil, socket, subprocess, sys
+import hashlib, json, os, posixpath, re, shutil, socket, subprocess, sys
 from pathlib import Path
+
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+def _safe_rel(raw_path):
+    if not isinstance(raw_path, str) or not raw_path or not raw_path.strip():
+        return None
+    if "\x00" in raw_path or "\\" in raw_path or raw_path.startswith("/") or raw_path.endswith("/"):
+        return None
+    if _WIN_DRIVE_RE.match(raw_path):
+        return None
+    if any(p == ".." for p in raw_path.split("/")):
+        return None
+    norm = posixpath.normpath(raw_path)
+    if norm in ("", ".") or norm.startswith("/") or ".." in norm.split("/"):
+        return None
+    return norm
 
 cfg = json.loads(sys.stdin.read())
 remote_cwd = os.path.expanduser(cfg.get("remote_cwd") or "~")
+remote_cwd_real = os.path.realpath(remote_cwd)
 sync_files = cfg.get("sync_files") or []
 health_cmd = (cfg.get("health_cmd") or "").strip()
 agy_bin = os.path.expanduser(cfg.get("agy_bin") or "")
@@ -121,7 +145,21 @@ if agy_exec:
         out["agy_server"] = {"bin": agy_exec, "status": f"error:{exc}", "auth": "unknown", "active_turns": None}
 
 for rel in sync_files:
-    p = Path(remote_cwd) / rel
+    norm = _safe_rel(rel)
+    if not norm:
+        out["remote_hashes"][rel] = None
+        continue
+    candidate = os.path.join(remote_cwd_real, *norm.split("/"))
+    parent_real = os.path.realpath(os.path.dirname(candidate))
+    target_real = os.path.realpath(candidate)
+    if (
+        os.path.commonpath([remote_cwd_real, parent_real]) != remote_cwd_real
+        or target_real == remote_cwd_real
+        or os.path.commonpath([remote_cwd_real, target_real]) != remote_cwd_real
+    ):
+        out["remote_hashes"][rel] = None
+        continue
+    p = Path(target_real)
     if p.is_file():
         h = hashlib.sha256()
         with p.open("rb") as f:
@@ -184,15 +222,377 @@ with log_path.open("wb") as logf:
 print(json.dumps({"pid": proc.pid, "remote_task_dir": str(tdir)}))
 """
 
+_REMOTE_SYNC_SCRIPT = r"""
+import base64, hashlib, json, os, posixpath, re, stat, sys, tempfile
+
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+def _validate_rel(raw_path):
+    if not isinstance(raw_path, str):
+        raise ValueError("path must be a string")
+    if not raw_path or not raw_path.strip():
+        raise ValueError("path must not be empty")
+    if "\x00" in raw_path:
+        raise ValueError("path must not contain null bytes")
+    if "\\" in raw_path:
+        raise ValueError("path must not contain backslashes")
+    if raw_path.startswith("/"):
+        raise ValueError("path must not be absolute")
+    if _WIN_DRIVE_RE.match(raw_path):
+        raise ValueError("path must not contain a Windows drive prefix")
+    if raw_path.endswith("/"):
+        raise ValueError("path must refer to a file, not a directory")
+    if any(p == ".." for p in raw_path.split("/")):
+        raise ValueError("path must not contain '..' components")
+    norm = posixpath.normpath(raw_path)
+    if norm in ("", ".") or norm.startswith("/") or ".." in norm.split("/"):
+        raise ValueError("path must resolve to a non-empty relative file path")
+    return norm
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+payload = json.loads(sys.stdin.read())
+remote_cwd = os.path.expanduser(payload.get("remote_cwd") or "~")
+root_real = os.path.realpath(remote_cwd)
+items = payload.get("files") or []
+results = []
+
+if not os.path.isdir(root_real):
+    for item in items:
+        results.append({"file": str(item.get("path") or ""), "ok": False, "error": f"remote_cwd does not exist: {remote_cwd}"})
+    print(json.dumps({"remote_cwd": root_real, "results": results}))
+    raise SystemExit(0)
+
+for item in items:
+    raw_rel = item.get("path")
+    try:
+        norm = _validate_rel(raw_rel)
+        dest = os.path.join(root_real, *norm.split("/"))
+        parent = os.path.dirname(dest)
+        parent_real = os.path.realpath(parent)
+        if os.path.commonpath([root_real, parent_real]) != root_real:
+            raise ValueError("remote parent escapes remote_cwd via symlink")
+        target_real = os.path.realpath(dest)
+        if target_real == root_real or os.path.commonpath([root_real, target_real]) != root_real:
+            raise ValueError("remote path escapes remote_cwd via symlink")
+        if os.path.isdir(dest) and not os.path.islink(dest):
+            raise ValueError("remote destination is a directory")
+        data = base64.b64decode(item["content_b64"].encode("ascii"), validate=True)
+        expected_sha = str(item.get("sha256") or "")
+        actual_in_sha = hashlib.sha256(data).hexdigest()
+        if expected_sha and actual_in_sha != expected_sha:
+            raise ValueError("decoded payload SHA-256 mismatch")
+        mode = 0o755 if (int(item.get("mode", 0o644)) & 0o100) else 0o644
+        os.makedirs(parent, exist_ok=True)
+        parent_real = os.path.realpath(parent)
+        if os.path.commonpath([root_real, parent_real]) != root_real:
+            raise ValueError("remote parent escaped remote_cwd after mkdir")
+        final_dest = os.path.join(parent_real, os.path.basename(dest))
+        if os.path.isdir(final_dest) and not os.path.islink(final_dest):
+            raise ValueError("remote destination is a directory")
+        fd, tmp_path = tempfile.mkstemp(prefix=".swarmer-sync-", dir=parent_real)
+        try:
+            with os.fdopen(fd, "wb") as tf:
+                tf.write(data)
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.chmod(tmp_path, mode)
+            os.replace(tmp_path, final_dest)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        verified_sha = _sha256_file(final_dest)
+        results.append({
+            "file": norm,
+            "ok": verified_sha == actual_in_sha,
+            "sha256": verified_sha,
+            "bytes": len(data),
+            "mode": oct(mode),
+            "error": "" if verified_sha == actual_in_sha else "post-write SHA-256 mismatch",
+        })
+    except Exception as exc:
+        results.append({"file": str(raw_rel or ""), "ok": False, "error": str(exc)})
+
+print(json.dumps({"remote_cwd": root_real, "results": results}))
+"""
+
+_REMOTE_PULL_SCRIPT = r"""
+import base64, hashlib, json, os, posixpath, re, stat, sys
+
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+def _validate_rel(raw_path):
+    if not isinstance(raw_path, str):
+        raise ValueError("path must be a string")
+    if not raw_path or not raw_path.strip():
+        raise ValueError("path must not be empty")
+    if "\x00" in raw_path:
+        raise ValueError("path must not contain null bytes")
+    if "\\" in raw_path:
+        raise ValueError("path must not contain backslashes")
+    if raw_path.startswith("/"):
+        raise ValueError("path must not be absolute")
+    if _WIN_DRIVE_RE.match(raw_path):
+        raise ValueError("path must not contain a Windows drive prefix")
+    if raw_path.endswith("/"):
+        raise ValueError("path must refer to a file, not a directory")
+    if any(p == ".." for p in raw_path.split("/")):
+        raise ValueError("path must not contain '..' components")
+    norm = posixpath.normpath(raw_path)
+    if norm in ("", ".") or norm.startswith("/") or ".." in norm.split("/"):
+        raise ValueError("path must resolve to a non-empty relative file path")
+    return norm
+
+payload = json.loads(sys.stdin.read())
+remote_cwd = os.path.expanduser(payload.get("remote_cwd") or "~")
+root_real = os.path.realpath(remote_cwd)
+artifacts = payload.get("artifacts") or []
+max_bytes = int(payload.get("max_bytes", 20 * 1024 * 1024))
+items = []
+
+for raw_rel in artifacts:
+    try:
+        norm = _validate_rel(raw_rel)
+    except Exception as exc:
+        items.append({"file": str(raw_rel or ""), "status": "error", "error": str(exc)})
+        continue
+    if not os.path.isdir(root_real):
+        items.append({"file": norm, "status": "skipped", "reason": f"remote_cwd does not exist: {remote_cwd}"})
+        continue
+    candidate = os.path.join(root_real, *norm.split("/"))
+    parent_real = os.path.realpath(os.path.dirname(candidate))
+    target_real = os.path.realpath(candidate)
+    if (
+        os.path.commonpath([root_real, parent_real]) != root_real
+        or target_real == root_real
+        or os.path.commonpath([root_real, target_real]) != root_real
+    ):
+        items.append({"file": norm, "status": "error", "error": "remote path escapes remote_cwd via symlink"})
+        continue
+    if not os.path.exists(target_real):
+        items.append({"file": norm, "status": "skipped", "reason": "missing"})
+        continue
+    try:
+        st = os.stat(target_real)
+    except OSError as exc:
+        items.append({"file": norm, "status": "error", "error": str(exc)})
+        continue
+    if not stat.S_ISREG(st.st_mode):
+        items.append({"file": norm, "status": "skipped", "reason": "not_a_regular_file"})
+        continue
+    if st.st_size > max_bytes:
+        items.append({
+            "file": norm,
+            "status": "skipped",
+            "reason": f"exceeds max_bytes ({st.st_size} > {max_bytes})",
+            "size_bytes": st.st_size,
+        })
+        continue
+    try:
+        with open(target_real, "rb") as f:
+            data = f.read(max_bytes + 1)
+    except OSError as exc:
+        items.append({"file": norm, "status": "error", "error": str(exc)})
+        continue
+    if len(data) > max_bytes:
+        items.append({
+            "file": norm,
+            "status": "skipped",
+            "reason": f"exceeds max_bytes ({len(data)} > {max_bytes})",
+            "size_bytes": len(data),
+        })
+        continue
+    sha = hashlib.sha256(data).hexdigest()
+    mode = 0o755 if (st.st_mode & 0o100) else 0o644
+    items.append({
+        "file": norm,
+        "status": "ok",
+        "size_bytes": len(data),
+        "sha256": sha,
+        "mode": mode,
+        "content_b64": base64.b64encode(data).decode("ascii"),
+    })
+
+print(json.dumps({"remote_cwd": root_real, "items": items}))
+"""
+
 _REMOTE_WRAPPER_CODE = r"""#!/usr/bin/env python3
 import json, os, shutil, subprocess, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 
+
+def _git_run(repo_dir, *args):
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo_dir), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _resolve_git_repo(remote_cwd, remote_git_repo):
+    base = Path(os.path.expanduser(remote_cwd or "~"))
+    rel_repo = (remote_git_repo or "").strip()
+    candidate = (base / os.path.expanduser(rel_repo)) if rel_repo else base
+    if not candidate.is_dir():
+        return None
+    r = _git_run(candidate, "rev-parse", "--show-toplevel")
+    if r is None or r.returncode != 0 or not r.stdout.strip():
+        return None
+    return r.stdout.strip()
+
+
+def _parse_porcelain(text):
+    files = []
+    for line in text.splitlines():
+        if len(line) < 4:
+            continue
+        path_part = line[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        if path_part.startswith('"') and path_part.endswith('"'):
+            path_part = path_part[1:-1]
+        if path_part:
+            files.append(path_part)
+    return sorted(set(files))
+
+
+def _git_head_sha(repo_root):
+    r = _git_run(repo_root, "rev-parse", "HEAD")
+    return r.stdout.strip() if (r is not None and r.returncode == 0) else ""
+
+
+def _git_branch(repo_root):
+    r = _git_run(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
+    if r is not None and r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip()
+    sr = _git_run(repo_root, "symbolic-ref", "--short", "HEAD")
+    return sr.stdout.strip() if (sr is not None and sr.returncode == 0) else ""
+
+
+def _git_dirty_files(repo_root):
+    r = _git_run(repo_root, "status", "--porcelain", "-uall")
+    if r is None or r.returncode != 0:
+        return []
+    return _parse_porcelain(r.stdout)
+
+
+def _capture_git_before(remote_cwd, remote_git_repo):
+    repo_root = _resolve_git_repo(remote_cwd, remote_git_repo)
+    if not repo_root:
+        return {
+            "in_git": False,
+            "repo_root": "",
+            "base_sha": "",
+            "base_branch": "",
+            "base_dirty_files": [],
+        }
+    return {
+        "in_git": True,
+        "repo_root": repo_root,
+        "base_sha": _git_head_sha(repo_root),
+        "base_branch": _git_branch(repo_root),
+        "base_dirty_files": _git_dirty_files(repo_root),
+    }
+
+
+def _finalize_git_after(before, access):
+    if not before.get("in_git"):
+        return {
+            "in_git": False,
+            "repo_root": "",
+            "base_sha": "",
+            "base_branch": "",
+            "base_dirty_files": [],
+            "head_sha": "",
+            "head_branch": "",
+            "commits_added": 0,
+            "dirty_files": [],
+            "new_dirty_files": [],
+            "actual_files_changed": [],
+        }
+    repo_root = before["repo_root"]
+    base_sha = before.get("base_sha") or ""
+    base_dirty_files = list(before.get("base_dirty_files") or [])
+    base_dirty_set = set(base_dirty_files)
+    head_sha = _git_head_sha(repo_root)
+    head_branch = _git_branch(repo_root)
+    dirty_files = _git_dirty_files(repo_root)
+    new_dirty_files = sorted(set(dirty_files) - base_dirty_set)
+
+    commits_added = 0
+    diff_files = set()
+    if base_sha and head_sha:
+        if base_sha != head_sha:
+            cr = _git_run(repo_root, "rev-list", "--count", f"{base_sha}..{head_sha}")
+            if cr is not None and cr.returncode == 0:
+                try:
+                    commits_added = int(cr.stdout.strip())
+                except ValueError:
+                    commits_added = 0
+            dr = _git_run(repo_root, "diff", "--name-only", f"{base_sha}..{head_sha}")
+            if dr is not None and dr.returncode == 0:
+                for ln in dr.stdout.splitlines():
+                    s = ln.strip()
+                    if s:
+                        diff_files.add(s)
+    elif not base_sha and head_sha:
+        cr = _git_run(repo_root, "rev-list", "--count", head_sha)
+        if cr is not None and cr.returncode == 0:
+            try:
+                commits_added = int(cr.stdout.strip())
+            except ValueError:
+                commits_added = 0
+        lr = _git_run(repo_root, "log", "--name-only", "--pretty=format:", head_sha)
+        if lr is not None and lr.returncode == 0:
+            for ln in lr.stdout.splitlines():
+                s = ln.strip()
+                if s:
+                    diff_files.add(s)
+
+    actual_set = diff_files | set(new_dirty_files)
+    if str(access or "") == "ro":
+        actual_set -= base_dirty_set
+
+    return {
+        "in_git": True,
+        "repo_root": repo_root,
+        "base_sha": base_sha,
+        "base_branch": before.get("base_branch") or "",
+        "base_dirty_files": base_dirty_files,
+        "head_sha": head_sha,
+        "head_branch": head_branch,
+        "commits_added": commits_added,
+        "dirty_files": dirty_files,
+        "new_dirty_files": new_dirty_files,
+        "actual_files_changed": sorted(actual_set),
+    }
+
+
 spec_path = Path(sys.argv[1])
 spec = json.loads(spec_path.read_text(encoding="utf-8"))
 tdir = spec_path.parent
 t0 = time.time()
+
+remote_cwd = os.path.expanduser(spec.get("remote_cwd") or "~")
+remote_git_repo = str(spec.get("remote_git_repo") or "")
+access = str(spec.get("access") or "")
+git_before = _capture_git_before(remote_cwd, remote_git_repo)
 
 env = os.environ.copy()
 extra_paths = [
@@ -205,16 +605,20 @@ env["PATH"] = ":".join(extra_paths) + ":" + env.get("PATH", "")
 agy_bin = os.path.expanduser(spec.get("agy_bin") or "")
 agy_exec = agy_bin if (agy_bin and os.path.isfile(agy_bin)) else shutil.which("agy", path=env["PATH"])
 if not agy_exec:
+    git_after = _finalize_git_after(git_before, access)
     res_obj = {
         "returncode": 127,
         "status": "failed",
         "error": "agy binary not found on remote host",
         "stdout": "",
         "stderr": "agy binary not found on remote host",
+        "git": git_after,
         "elapsed_seconds": 0.0,
         "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    (tdir / "remote_done.json").write_text(json.dumps(res_obj, indent=2), encoding="utf-8")
+    tmp = tdir / "remote_done.json.tmp"
+    tmp.write_text(json.dumps(res_obj, indent=2), encoding="utf-8")
+    os.replace(tmp, tdir / "remote_done.json")
     raise SystemExit(127)
 
 cmd = [
@@ -238,13 +642,14 @@ if spec.get("dangerously_skip_permissions"):
 
 proc = subprocess.run(
     cmd,
-    cwd=os.path.expanduser(spec.get("remote_cwd") or "~"),
+    cwd=remote_cwd,
     env=env,
     capture_output=True,
     text=True,
     check=False,
 )
 elapsed = round(time.time() - t0, 1)
+git_after = _finalize_git_after(git_before, access)
 
 parsed = None
 raw_out = (proc.stdout or "").strip()
@@ -283,6 +688,7 @@ res_obj = {
     "summary": summary_text,
     "stderr": (proc.stderr or "").strip()[-1500:],
     "parsed_json": parsed if isinstance(parsed, dict) else None,
+    "git": git_after,
     "elapsed_seconds": elapsed,
     "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
@@ -296,7 +702,7 @@ import json, os, sys
 from pathlib import Path
 
 payload = json.loads(sys.stdin.read())
-tdir = Path(payload["remote_task_dir"])
+tdir = Path(os.path.expanduser(payload["remote_task_dir"]))
 done_file = tdir / "remote_done.json"
 pid_file = tdir / "pid"
 log_file = tdir / "wrapper.log"
@@ -423,6 +829,72 @@ def _parse_pid(val: Any) -> int | None:
     return None
 
 
+def validate_safe_rel_path(raw_path: Any) -> str:
+    """Validate and normalize a relative POSIX file path, rejecting traversal or absolute paths."""
+    if not isinstance(raw_path, str):
+        raise ValueError("path must be a string")
+    if not raw_path or not raw_path.strip():
+        raise ValueError("path must not be empty")
+    if "\x00" in raw_path:
+        raise ValueError("path must not contain null bytes")
+    if "\\" in raw_path:
+        raise ValueError("path must not contain backslashes")
+    if raw_path.startswith("/"):
+        raise ValueError("path must not be absolute")
+    if _WIN_DRIVE_RE.match(raw_path):
+        raise ValueError("path must not contain a Windows drive prefix")
+    if raw_path.endswith("/"):
+        raise ValueError("path must refer to a file, not a directory")
+    if any(part == ".." for part in raw_path.split("/")):
+        raise ValueError("path must not contain '..' components")
+    norm = posixpath.normpath(raw_path)
+    if norm in ("", ".") or norm.startswith("/") or ".." in norm.split("/"):
+        raise ValueError("path must resolve to a non-empty relative file path")
+    return norm
+
+
+def _resolve_contained_path(root: Path, norm_rel: str) -> tuple[Path, Path]:
+    """Return `(root_real, candidate_path)` after verifying symlink-resolved containment."""
+    root_real = Path(os.path.realpath(str(root)))
+    root_str = str(root_real)
+    candidate = root_real.joinpath(*norm_rel.split("/"))
+    parent_real = os.path.realpath(str(candidate.parent))
+    if os.path.commonpath([root_str, parent_real]) != root_str:
+        raise ValueError(f"path escapes root via parent symlink: {norm_rel}")
+    target_real = os.path.realpath(str(candidate))
+    if target_real == root_str or os.path.commonpath([root_str, target_real]) != root_str:
+        raise ValueError(f"path escapes root via symlink: {norm_rel}")
+    return root_real, candidate
+
+
+def _atomic_write_bytes(dest: Path, data: bytes, mode: int, root_real: Path) -> None:
+    """Atomically write bytes into `dest` inside `root_real` with safe permissions."""
+    root_str = str(root_real)
+    parent = dest.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    parent_real = os.path.realpath(str(parent))
+    if os.path.commonpath([root_str, parent_real]) != root_str:
+        raise ValueError(f"destination parent escapes root: {dest.name}")
+    final_dest = Path(parent_real) / dest.name
+    if final_dest.is_dir() and not final_dest.is_symlink():
+        raise ValueError(f"destination is a directory: {final_dest}")
+    safe_mode = 0o755 if (mode & 0o100) else 0o644
+    fd, tmp_path = tempfile.mkstemp(prefix=".swarmer-tmp-", dir=parent_real)
+    try:
+        with os.fdopen(fd, "wb") as tf:
+            tf.write(data)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.chmod(tmp_path, safe_mode)
+        os.replace(tmp_path, final_dest)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def _sha256_file(path: Path) -> str | None:
     if not path.is_file():
         return None
@@ -439,9 +911,17 @@ def _ssh_python(ssh_host: str, script: str, payload: dict[str, Any], timeout: in
     Base64-encodes the script so SSH's remote shell invocation never splits on
     newlines, quotes, or shell metacharacters.
     """
+    if (
+        not isinstance(ssh_host, str)
+        or not ssh_host
+        or ssh_host.startswith("-")
+        or any(ch.isspace() for ch in ssh_host)
+        or "\x00" in ssh_host
+    ):
+        raise RuntimeError(f"Invalid SSH host alias: {ssh_host!r}")
     b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
     remote_cmd = f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\""
-    cmd = ["ssh", *SSH_BASE_OPTS, ssh_host, remote_cmd]
+    cmd = ["ssh", *SSH_BASE_OPTS, "--", ssh_host, remote_cmd]
     proc = subprocess.run(
         cmd,
         input=json.dumps(payload),
@@ -652,6 +1132,8 @@ def spawn_remote_task(
     spec = {
         "task_id": task_id,
         "remote_cwd": remote_cwd,
+        "remote_git_repo": str(target_cfg.get("remote_git_repo") or ""),
+        "access": access,
         "agy_bin": agy_bin,
         "model": agy_model,
         "effort": effort,
@@ -684,11 +1166,331 @@ def spawn_remote_task(
     }
 
 
+def sync_target_files(
+    target_cfg: dict[str, Any],
+    local_cwd: Path | str,
+    files: list[str] | None = None,
+    dry_run: bool = False,
+    *,
+    target_name: str = "",
+) -> dict[str, Any]:
+    """Probe SHA-256 drift and atomically sync configured or explicit files to a remote target."""
+    target_label = target_name or str(target_cfg.get("name") or target_cfg.get("ssh") or "")
+    ssh_host = str(target_cfg.get("ssh") or "").strip() if isinstance(target_cfg, dict) else ""
+    remote_cwd = str(target_cfg.get("remote_cwd") or "~") if isinstance(target_cfg, dict) else "~"
+    raw_files = list(files) if files is not None else list((target_cfg or {}).get("sync_files") or [])
+
+    would_sync: list[str] = []
+    synced: list[str] = []
+    in_sync: list[str] = []
+    missing_local: list[str] = []
+    errors: list[dict[str, str]] = []
+
+    if not ssh_host:
+        errors.append({"file": "", "error": "missing ssh host in target config"})
+        return {
+            "ok": False,
+            "target": target_label,
+            "dry_run": bool(dry_run),
+            "would_sync": would_sync,
+            "synced": synced,
+            "in_sync": in_sync,
+            "missing_local": missing_local,
+            "errors": errors,
+        }
+
+    local_root = Path(local_cwd)
+    valid_entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in raw_files:
+        try:
+            norm = validate_safe_rel_path(raw)
+        except ValueError as exc:
+            errors.append({"file": str(raw), "error": str(exc)})
+            continue
+        if norm in seen:
+            continue
+        seen.add(norm)
+        try:
+            _, candidate = _resolve_contained_path(local_root, norm)
+        except ValueError as exc:
+            errors.append({"file": norm, "error": str(exc)})
+            continue
+        if not candidate.exists():
+            missing_local.append(norm)
+            continue
+        if not candidate.is_file():
+            errors.append({"file": norm, "error": "local path is not a regular file"})
+            continue
+        try:
+            st = candidate.stat()
+            if not stat.S_ISREG(st.st_mode):
+                errors.append({"file": norm, "error": "local path is not a regular file"})
+                continue
+            local_sha = _sha256_file(candidate)
+        except OSError as exc:
+            errors.append({"file": norm, "error": str(exc)})
+            continue
+        if local_sha is None:
+            missing_local.append(norm)
+            continue
+        valid_entries.append(
+            {
+                "file": norm,
+                "path": candidate,
+                "sha256": local_sha,
+                "mode": 0o755 if (st.st_mode & stat.S_IXUSR) else 0o644,
+            }
+        )
+
+    if not valid_entries:
+        return {
+            "ok": len(missing_local) == 0 and len(errors) == 0,
+            "target": target_label,
+            "dry_run": bool(dry_run),
+            "would_sync": would_sync,
+            "synced": synced,
+            "in_sync": in_sync,
+            "missing_local": missing_local,
+            "errors": errors,
+        }
+
+    valid_paths = [e["file"] for e in valid_entries]
+    try:
+        probe_raw = _ssh_python(
+            ssh_host,
+            _REMOTE_PROBE_SCRIPT,
+            {
+                "remote_cwd": remote_cwd,
+                "sync_files": valid_paths,
+                "health_cmd": "",
+                "agy_bin": "",
+            },
+            timeout=15,
+        )
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+        errors.append({"file": "", "error": f"remote probe failed: {exc}"})
+        return {
+            "ok": False,
+            "target": target_label,
+            "dry_run": bool(dry_run),
+            "would_sync": would_sync,
+            "synced": synced,
+            "in_sync": in_sync,
+            "missing_local": missing_local,
+            "errors": errors,
+        }
+
+    remote_hashes = (probe_raw or {}).get("remote_hashes") or {}
+    to_push: list[dict[str, Any]] = []
+    for entry in valid_entries:
+        rel = entry["file"]
+        if remote_hashes.get(rel) == entry["sha256"]:
+            in_sync.append(rel)
+        elif dry_run:
+            would_sync.append(rel)
+        else:
+            to_push.append(entry)
+
+    if not dry_run and to_push:
+        payload_files: list[dict[str, Any]] = []
+        entry_by_rel: dict[str, dict[str, Any]] = {}
+        for entry in to_push:
+            rel = entry["file"]
+            try:
+                data = entry["path"].read_bytes()
+            except OSError as exc:
+                errors.append({"file": rel, "error": str(exc)})
+                continue
+            digest = hashlib.sha256(data).hexdigest()
+            entry_by_rel[rel] = {**entry, "sha256": digest}
+            payload_files.append(
+                {
+                    "path": rel,
+                    "content_b64": base64.b64encode(data).decode("ascii"),
+                    "mode": entry["mode"],
+                    "sha256": digest,
+                }
+            )
+        if payload_files:
+            try:
+                sync_resp = _ssh_python(
+                    ssh_host,
+                    _REMOTE_SYNC_SCRIPT,
+                    {"remote_cwd": remote_cwd, "files": payload_files},
+                    timeout=60,
+                )
+            except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+                errors.append({"file": "", "error": f"remote sync failed: {exc}"})
+            else:
+                seen_resp: set[str] = set()
+                for item in (sync_resp or {}).get("results") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    rel = str(item.get("file") or "")
+                    if rel not in entry_by_rel:
+                        continue
+                    seen_resp.add(rel)
+                    expected_sha = entry_by_rel[rel]["sha256"]
+                    remote_sha = str(item.get("sha256") or "")
+                    if item.get("ok") and remote_sha == expected_sha:
+                        synced.append(rel)
+                    else:
+                        err_msg = str(item.get("error") or "remote SHA-256 verification failed")
+                        errors.append({"file": rel, "error": err_msg})
+                for rel in entry_by_rel:
+                    if rel not in seen_resp:
+                        errors.append({"file": rel, "error": "missing from remote sync response"})
+
+    return {
+        "ok": len(missing_local) == 0 and len(errors) == 0,
+        "target": target_label,
+        "dry_run": bool(dry_run),
+        "would_sync": would_sync,
+        "synced": synced,
+        "in_sync": in_sync,
+        "missing_local": missing_local,
+        "errors": errors,
+    }
+
+
+def pull_remote_artifacts(
+    target_cfg: dict[str, Any],
+    workspace_root: Path | str,
+    artifacts: list[str],
+    max_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
+) -> dict[str, Any]:
+    """Pull remote artifacts over SSH with strict path validation, size cap, and SHA-256 verification."""
+    pulled: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+
+    raw_artifacts = list(artifacts or [])
+    if not raw_artifacts:
+        return {"ok": True, "pulled": pulled, "skipped": skipped, "errors": errors}
+
+    if max_bytes < 0:
+        errors.append({"file": "", "error": "max_bytes must be non-negative"})
+        return {"ok": False, "pulled": pulled, "skipped": skipped, "errors": errors}
+
+    ssh_host = str(target_cfg.get("ssh") or "").strip() if isinstance(target_cfg, dict) else ""
+    remote_cwd = str(target_cfg.get("remote_cwd") or "~") if isinstance(target_cfg, dict) else "~"
+    if not ssh_host:
+        errors.append({"file": "", "error": "missing ssh host in target config"})
+        return {"ok": False, "pulled": pulled, "skipped": skipped, "errors": errors}
+
+    ws_root = Path(workspace_root)
+    valid_paths: list[str] = []
+    local_targets: dict[str, tuple[Path, Path]] = {}
+    for raw in raw_artifacts:
+        try:
+            norm = validate_safe_rel_path(raw)
+        except ValueError as exc:
+            errors.append({"file": str(raw), "error": str(exc)})
+            continue
+        if norm in local_targets:
+            continue
+        try:
+            root_real, candidate = _resolve_contained_path(ws_root, norm)
+        except ValueError as exc:
+            errors.append({"file": norm, "error": str(exc)})
+            continue
+        local_targets[norm] = (root_real, candidate)
+        valid_paths.append(norm)
+
+    if not valid_paths:
+        return {"ok": False, "pulled": pulled, "skipped": skipped, "errors": errors}
+
+    try:
+        resp = _ssh_python(
+            ssh_host,
+            _REMOTE_PULL_SCRIPT,
+            {
+                "remote_cwd": remote_cwd,
+                "artifacts": valid_paths,
+                "max_bytes": int(max_bytes),
+            },
+            timeout=60,
+        )
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+        errors.append({"file": "", "error": f"remote pull failed: {exc}"})
+        return {"ok": False, "pulled": pulled, "skipped": skipped, "errors": errors}
+
+    seen_resp: set[str] = set()
+    for item in (resp or {}).get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        rel = str(item.get("file") or "")
+        if rel not in local_targets:
+            continue
+        seen_resp.add(rel)
+        status = str(item.get("status") or "")
+        if status == "skipped":
+            entry: dict[str, Any] = {"file": rel, "reason": str(item.get("reason") or "skipped")}
+            if "size_bytes" in item:
+                entry["size_bytes"] = item["size_bytes"]
+            skipped.append(entry)
+            continue
+        if status != "ok":
+            errors.append({"file": rel, "error": str(item.get("error") or "remote pull error")})
+            continue
+        try:
+            root_real, candidate = _resolve_contained_path(ws_root, validate_safe_rel_path(rel))
+            b64_data = item.get("content_b64")
+            if not isinstance(b64_data, str):
+                raise ValueError("missing content_b64 in remote response")
+            data = base64.b64decode(b64_data.encode("ascii"), validate=True)
+            if len(data) > max_bytes:
+                skipped.append(
+                    {
+                        "file": rel,
+                        "reason": f"exceeds max_bytes ({len(data)} > {max_bytes})",
+                        "size_bytes": len(data),
+                    }
+                )
+                continue
+            expected_sha = str(item.get("sha256") or "")
+            actual_sha = hashlib.sha256(data).hexdigest()
+            if not expected_sha or actual_sha != expected_sha:
+                raise ValueError("artifact SHA-256 verification failed")
+            mode = 0o755 if (int(item.get("mode", 0o644)) & 0o100) else 0o644
+            _atomic_write_bytes(candidate, data, mode, root_real)
+            written_sha = _sha256_file(candidate)
+            if written_sha != expected_sha:
+                raise ValueError("post-write local SHA-256 verification failed")
+            pulled.append(
+                {
+                    "file": rel,
+                    "bytes": len(data),
+                    "sha256": written_sha,
+                    "mode": oct(mode),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"file": rel, "error": str(exc)})
+
+    for rel in valid_paths:
+        if rel not in seen_resp:
+            errors.append({"file": rel, "error": "missing from remote pull response"})
+
+    return {
+        "ok": len(errors) == 0 and len(skipped) == 0,
+        "pulled": pulled,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
 def poll_remote_task(meta: dict[str, Any], target_cfg: dict[str, Any]) -> dict[str, Any]:
     ssh_host = str(target_cfg["ssh"])
     rdir = str(meta.get("remote_task_dir") or "")
     if not rdir:
-        return {"done": True, "running": False, "remote_done": {"returncode": 1, "status": "failed", "error": "missing remote_task_dir"}}
+        return {
+            "done": True,
+            "running": False,
+            "remote_done": {"returncode": 1, "status": "failed", "error": "missing remote_task_dir"},
+            "log_tail": "",
+        }
     return _ssh_python(ssh_host, _REMOTE_POLL_SCRIPT, {"remote_task_dir": rdir}, timeout=15)
 
 
@@ -780,12 +1582,138 @@ def _format_cancelled_remote_msg(meta: dict[str, Any], target_name: str, stopped
     )
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def finalize_remote_done(
+    meta: dict[str, Any],
+    target_cfg: dict[str, Any],
+    remote_done: dict[str, Any],
+    *,
+    pull_artifacts: bool = True,
+) -> tuple[dict[str, Any], str]:
+    """Build attested DONE.json payload and report.md text for a succeeded remote task."""
+    task_id = meta["task_id"]
+    target_name = meta.get("execution_target", "remote")
+    rc = _safe_int(remote_done.get("returncode"), 0)
+    summary = str(remote_done.get("summary") or "").strip()
+    elapsed = float(
+        remote_done.get("elapsed_seconds")
+        or round(time.time() - float(meta.get("created_ts", time.time())), 1)
+    )
+    remote_cid = str(remote_done.get("remote_conversation_id") or "")
+
+    git_snap = remote_done.get("git") if isinstance(remote_done.get("git"), dict) else {}
+    in_git = bool(git_snap.get("in_git", False))
+    base_sha = str(git_snap.get("base_sha") or "")
+    head_sha = str(git_snap.get("head_sha") or "")
+    commits_added = _safe_int(git_snap.get("commits_added"), 0)
+    dirty_files = [str(x) for x in (git_snap.get("dirty_files") or [])]
+    dirty_tree = bool(dirty_files)
+    actual_files_changed = [str(x) for x in (git_snap.get("actual_files_changed") or [])]
+
+    if in_git:
+        files_changed = actual_files_changed
+    else:
+        fallback_changed = [str(x) for x in (remote_done.get("files_changed") or [])]
+        files_changed = sorted(set(actual_files_changed) | set(fallback_changed))
+
+    attestation = {
+        "in_git": in_git,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "commits_added": commits_added,
+        "dirty_tree": dirty_tree,
+        "dirty_files": dirty_files,
+        "actual_files_changed": actual_files_changed,
+        "remote_host": target_cfg.get("ssh"),
+        "remote_returncode": rc,
+        "remote_task_dir": meta.get("remote_task_dir", ""),
+    }
+
+    done_payload: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "task_id": task_id,
+        "title": meta["title"],
+        "execution_target": target_name,
+        "conversation_id": remote_cid or f"remote:{target_name}:{task_id}",
+        "status": "ok",
+        "summary": summary[:4000],
+        "verification": f"remote agy exit=0 on {target_name}",
+        "files_changed": files_changed,
+        "decisions": "",
+        "open_questions": "",
+        "elapsed_seconds": elapsed,
+        "completed_at": remote_done.get("completed_at") or now_iso(),
+        "attestation": attestation,
+    }
+
+    pulled_result: dict[str, Any] | None = None
+    configured_artifacts = list(target_cfg.get("pull_artifacts") or [])
+    if pull_artifacts and configured_artifacts:
+        ws_raw = meta.get("workspace_root") or meta.get("cwd") or ""
+        workspace_root = Path(str(ws_raw)) if ws_raw else Path.cwd()
+        pulled_result = pull_remote_artifacts(target_cfg, workspace_root, configured_artifacts)
+        done_payload["pulled_artifacts"] = pulled_result
+
+    if in_git:
+        b_short = base_sha[:12] if base_sha else "(empty)"
+        h_short = head_sha[:12] if head_sha else "(empty)"
+        dirty_label = f"yes ({len(dirty_files)})" if dirty_tree else "no"
+        att_line = f"- Attestation: git={b_short}..{h_short} (+{commits_added} commits) | dirty={dirty_label}\n"
+    else:
+        att_line = "- Attestation: git=none | dirty=n/a\n"
+
+    report_parts = [
+        f"## Remote Task Result: {meta['title']} (`{task_id}`)\n",
+        f"- **Status**: `ok` | **Target**: `{target_name}` (`{target_cfg.get('ssh')}`) | **Duration**: {elapsed}s\n",
+        f"- **Remote Conversation**: `{remote_cid}`\n" if remote_cid else "",
+        f"- **Model**: `{meta.get('model')}`\n",
+        att_line,
+        f"\n### Summary\n{summary or '(empty output)'}\n",
+        "\n### Files Changed (git-verified)\n",
+    ]
+    if files_changed:
+        report_parts.extend(f"- `{p}`\n" for p in files_changed)
+    elif in_git:
+        report_parts.append("(none)\n")
+    else:
+        report_parts.append("(not a git repository)\n")
+
+    if pulled_result is not None:
+        report_parts.append("\n### Pulled Artifacts\n")
+        for item in pulled_result.get("pulled") or []:
+            sha_short = str(item.get("sha256") or "")[:12]
+            report_parts.append(
+                f"- pulled: `{item.get('file')}` ({item.get('bytes')} bytes, sha256=`{sha_short}`)\n"
+            )
+        for item in pulled_result.get("skipped") or []:
+            report_parts.append(
+                f"- skipped: `{item.get('file')}` ({item.get('reason')})\n"
+            )
+        for item in pulled_result.get("errors") or []:
+            report_parts.append(
+                f"- error: `{item.get('file')}` ({item.get('error')})\n"
+            )
+        if not (pulled_result.get("pulled") or pulled_result.get("skipped") or pulled_result.get("errors")):
+            report_parts.append("(none)\n")
+
+    return done_payload, "".join(report_parts)
+
+
 def wait_remote_task(
     meta: dict[str, Any],
     target_cfg: dict[str, Any],
     tdir: Path,
     poll: float,
     timeout: float,
+    pull_artifacts: bool = True,
 ) -> tuple[int, str]:
     """Wait for a remote `--target` task over SSH and mirror DONE.json / report.md locally."""
     t_start = time.time()
@@ -812,42 +1740,26 @@ def wait_remote_task(
             time.sleep(max(3.0, poll))
             continue
 
+        cancelled = _read_cancelled_stopped(tdir)
+        if cancelled is not None:
+            return 4, _format_cancelled_remote_msg(meta, target_name, cancelled)
+
         if polled.get("done"):
             rd = polled.get("remote_done") or {}
             rc = int(rd.get("returncode", 1))
             summary = str(rd.get("summary") or "").strip()
             stderr = str(rd.get("stderr") or rd.get("error") or "").strip()
-            elapsed = float(rd.get("elapsed_seconds") or round(time.time() - float(meta.get("created_ts", time.time())), 1))
-            remote_cid = str(rd.get("remote_conversation_id") or "")
 
             if rc == 0:
-                done_payload = {
-                    "schema_version": SCHEMA_VERSION,
-                    "task_id": task_id,
-                    "title": meta["title"],
-                    "execution_target": target_name,
-                    "conversation_id": remote_cid or f"remote:{target_name}:{task_id}",
-                    "status": "ok",
-                    "summary": summary[:4000],
-                    "verification": f"remote agy exit=0 on {target_name}",
-                    "files_changed": [],
-                    "decisions": "",
-                    "open_questions": "",
-                    "elapsed_seconds": elapsed,
-                    "completed_at": rd.get("completed_at") or now_iso(),
-                    "attestation": {
-                        "remote_host": target_cfg.get("ssh"),
-                        "remote_returncode": rc,
-                        "remote_task_dir": meta.get("remote_task_dir", ""),
-                    },
-                }
-                report_text = (
-                    f"## Remote Task Result: {meta['title']} (`{task_id}`)\n"
-                    f"- **Status**: `ok` | **Target**: `{target_name}` (`{target_cfg.get('ssh')}`) | **Duration**: {elapsed}s\n"
-                    + (f"- **Remote Conversation**: `{remote_cid}`\n" if remote_cid else "")
-                    + f"- **Model**: `{meta.get('model')}`\n\n"
-                    f"### Summary\n{summary or '(empty output)'}\n"
+                done_payload, report_text = finalize_remote_done(
+                    meta,
+                    target_cfg,
+                    rd,
+                    pull_artifacts=pull_artifacts,
                 )
+                cancelled = _read_cancelled_stopped(tdir)
+                if cancelled is not None:
+                    return 4, _format_cancelled_remote_msg(meta, target_name, cancelled)
                 atomic_write_text(tdir / "report.md", report_text)
                 atomic_write_json(tdir / "DONE.json", done_payload)
                 return 0, report_text.strip()
