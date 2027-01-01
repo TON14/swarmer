@@ -29,10 +29,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -315,7 +315,11 @@ jobs:
         run: python3 -m unittest discover -s tests -v
 
       - name: Run swarmer doctor
-        run: python3 scripts/swarmer.py doctor --cwd .
+        run: |
+          cfg="$(mktemp "${RUNNER_TEMP:-/tmp}/swarmer-doctor.XXXXXX")"
+          trap 'rm -f "$cfg"' EXIT
+          printf '{"preflight": {"max_load_per_cpu": 999.0}}\n' > "$cfg"
+          SWARMER_CONFIG="$cfg" python3 scripts/swarmer.py doctor --cwd .
 
       - name: CLI, template & live MCP stdio smoke tests
         run: |

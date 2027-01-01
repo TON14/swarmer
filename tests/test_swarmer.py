@@ -92,8 +92,11 @@ class TestSwarmerV11(unittest.TestCase):
             clear=False,
         )
         self.env_patch.start()
+        self.loadavg_patch = mock.patch("os.getloadavg", return_value=(0.5, 0.5, 0.5))
+        self.loadavg_patch.start()
 
     def tearDown(self) -> None:
+        self.loadavg_patch.stop()
         self.env_patch.stop()
         self.tmp.cleanup()
 
@@ -438,6 +441,22 @@ class TestSwarmerV11(unittest.TestCase):
         self.assertEqual(rc_cl, 0)
         self.assertEqual(json.loads(out_cl)["removed_count"], 1)
         self.assertTrue(cleanup_marker.exists())
+
+        # High CPU load must still trigger preflight_failed (rc=6)
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps({"preflight": {"max_load_per_cpu": 4.0}}),
+            encoding="utf-8",
+        )
+        with mock.patch("os.getloadavg", return_value=(142.46, 112.49, 90.0)), mock.patch(
+            "os.cpu_count", return_value=3
+        ), mock.patch.object(
+            swarmer, "conversation_rpc", return_value={"conversation": {"id": "c-pf-load"}}
+        ):
+            rc_ld, _, err_ld = _run_cli(
+                ["spawn", "--title", "High load", "--cwd", str(self.workspace), "--brief", "work"]
+            )
+            self.assertEqual(rc_ld, 6)
+            self.assertIn("preflight_failed", err_ld)
 
     def test_error_taxonomy_429_cooldown_fallback_and_resume(self) -> None:
         self.assertEqual(
@@ -1164,8 +1183,11 @@ class TestSwarmerWave1(unittest.TestCase):
             clear=False,
         )
         self.env_patch.start()
+        self.loadavg_patch = mock.patch("os.getloadavg", return_value=(0.5, 0.5, 0.5))
+        self.loadavg_patch.start()
 
     def tearDown(self) -> None:
+        self.loadavg_patch.stop()
         self.env_patch.stop()
         self.tmp.cleanup()
 
@@ -2487,8 +2509,11 @@ class TestSwarmerWave2(unittest.TestCase):
             clear=False,
         )
         self.env_patch.start()
+        self.loadavg_patch = mock.patch("os.getloadavg", return_value=(0.5, 0.5, 0.5))
+        self.loadavg_patch.start()
 
     def tearDown(self) -> None:
+        self.loadavg_patch.stop()
         self.env_patch.stop()
         self.tmp.cleanup()
 
@@ -3345,8 +3370,8 @@ print(json.dumps({{"conversation_id": "rem-c2", "result": "ro check"}}))
             "include:",
             "ubuntu-latest",
             "macos-latest",
-            "actions/checkout@v4",
-            "actions/setup-python@v5",
+            "actions/checkout@v6",
+            "actions/setup-python@v6",
             '"3.10"',
             '"3.12"',
             '"3.13"',
@@ -3649,8 +3674,11 @@ class TestSwarmerPostCompactHook(unittest.TestCase):
             clear=False,
         )
         self.env_patch.start()
+        self.loadavg_patch = mock.patch("os.getloadavg", return_value=(0.5, 0.5, 0.5))
+        self.loadavg_patch.start()
 
     def tearDown(self) -> None:
+        self.loadavg_patch.stop()
         self.env_patch.stop()
         self.tmp.cleanup()
 
@@ -4488,8 +4516,11 @@ class TestSwarmerChains(unittest.TestCase):
             clear=False,
         )
         self.env_patch.start()
+        self.loadavg_patch = mock.patch("os.getloadavg", return_value=(0.5, 0.5, 0.5))
+        self.loadavg_patch.start()
 
     def tearDown(self) -> None:
+        self.loadavg_patch.stop()
         self.env_patch.stop()
         self.tmp.cleanup()
 
@@ -6013,8 +6044,11 @@ class TestSwarmerTemplatesAndBudgets(unittest.TestCase):
             clear=False,
         )
         self.env_patch.start()
+        self.loadavg_patch = mock.patch("os.getloadavg", return_value=(0.5, 0.5, 0.5))
+        self.loadavg_patch.start()
 
     def tearDown(self) -> None:
+        self.loadavg_patch.stop()
         self.env_patch.stop()
         self.tmp.cleanup()
 
@@ -7346,9 +7380,12 @@ class TestSwarmerMcpDashboard(unittest.TestCase):
             clear=False,
         )
         self.env_patch.start()
+        self.loadavg_patch = mock.patch("os.getloadavg", return_value=(0.5, 0.5, 0.5))
+        self.loadavg_patch.start()
         os.environ.pop("SWARMER_DASHBOARD_HTML", None)
 
     def tearDown(self) -> None:
+        self.loadavg_patch.stop()
         self.env_patch.stop()
         self.tmp.cleanup()
 
