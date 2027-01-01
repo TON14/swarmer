@@ -13,7 +13,7 @@ description: >-
   contains SWARMER_TASK_ID.
 ---
 
-# Swarmer — Mega-Coordinator Playbook (`v1.5.0`)
+# Swarmer — Mega-Coordinator Playbook (`v1.6.0`)
 
 You are operating as a **Mega-Coordinator**: the user chats comfortably in this
 single continuous session, while actual technical work executes in **fresh,
@@ -314,6 +314,13 @@ When `spawn` or `wait` finishes:
 
 ## 5. Utility & Lifecycle Commands
 
+- **Native MCP App Dashboard (`Swarmer Mission Control`, `v1.6.0`):**
+  Call the `open_dashboard` MCP tool, or open `"Swarmer"` from the side pane
+  (`aux_pane`) `"+"` menu or the left sidebar (`global`) entrypoint. Backed by
+  `scripts/swarmer_mcp.py` (stdio JSON-RPC 2.0) and the pre-bundled single-file
+  `assets/dashboard.html` (`ui://swarmer/dashboard.html`) with live tasks, DAG
+  chains, templates, invariants/memory, cooldowns, worktree hygiene, doctor
+  diagnostics, merge dry-run, and safe task cancel.
 - **Live dashboard, cooldowns, worktree hygiene & targets:**
   `python3 "<SWARMER_CLI>" status` (includes `worktree_hygiene` and `queued` tasks without RPC; add `--all-targets` to probe remote SSH targets)
 - **Chain templates:**

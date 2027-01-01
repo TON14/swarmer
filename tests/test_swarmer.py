@@ -8,6 +8,7 @@ import ast
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,7 @@ import swarmer  # noqa: E402
 import swarmer_chain  # noqa: E402
 import swarmer_common  # noqa: E402
 import swarmer_git  # noqa: E402
+import swarmer_mcp  # noqa: E402
 import swarmer_ops  # noqa: E402
 import swarmer_remote  # noqa: E402
 import swarmer_templates  # noqa: E402
@@ -3322,7 +3324,7 @@ print(json.dumps({{"conversation_id": "rem-c2", "result": "ro check"}}))
     def test_ci_workflow_and_plugin_manifest_v13(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         plugin = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.5.0")
+        self.assertEqual(plugin["version"], "1.6.0")
 
         ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertNotIn("\t", ci_text)
@@ -7295,6 +7297,810 @@ class TestSwarmerTemplatesAndBudgets(unittest.TestCase):
             rpc_mock.assert_not_called()
         self.assertEqual(rc_bad, 2)
         self.assertIn("invalid_budgets", err_bad)
+
+
+class TestSwarmerMcpDashboard(unittest.TestCase):
+    """Comprehensive tests for Swarmer v1.6.0 native stdio MCP App Dashboard."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state_dir = self.root / "state"
+        self.app_data = self.root / "appdata"
+        self.workspace = self.root / "ws"
+        self.workspace.mkdir(parents=True)
+        self.other_ws = self.root / "other-ws"
+        self.other_ws.mkdir(parents=True)
+        self.mcp_script = Path(__file__).resolve().parent.parent / "scripts" / "swarmer_mcp.py"
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "SWARMER_STATE_DIR": str(self.state_dir),
+                "SWARMER_NO_DETACH": "1",
+                "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
+                "ANTIGRAVITY_PROJECT_ID": "proj-v16",
+                "ANTIGRAVITY_CONVERSATION_ID": "coord-main-v16",
+                "ANTIGRAVITY_LS_ADDRESS": "localhost:9999",
+                "ANTIGRAVITY_CSRF_TOKEN": "test-token",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+        os.environ.pop("SWARMER_DASHBOARD_HTML", None)
+
+    def tearDown(self) -> None:
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def _create_task(
+        self,
+        task_id: str,
+        conv_id: str = "",
+        *,
+        title: str | None = None,
+        cwd: Path | None = None,
+        project_id: str = "proj-v16",
+        project_key: str | None = None,
+        extra_meta: dict | None = None,
+        done: dict | None = None,
+        stopped: dict | None = None,
+        report_md: str | None = None,
+    ) -> Path:
+        eff_cwd = (cwd or self.workspace).resolve()
+        pkey = project_key or swarmer_common.project_key(project_id, str(eff_cwd))
+        tdir = self.state_dir / "tasks" / task_id
+        tdir.mkdir(parents=True, exist_ok=True)
+        now_ts = time.time()
+        meta = {
+            "task_id": task_id,
+            "title": title or task_id,
+            "conversation_id": conv_id,
+            "execution_target": "local",
+            "project_id": project_id,
+            "project_key": pkey,
+            "cwd": str(eff_cwd),
+            "mode": "single",
+            "access": "rw",
+            "model": "gemini-helium-xhigh",
+            "created_ts": now_ts,
+            "created_at": swarmer_common.now_iso(),
+        }
+        if extra_meta:
+            meta.update(extra_meta)
+        swarmer.atomic_write_json(tdir / "meta.json", meta)
+        if conv_id:
+            swarmer.atomic_write_json(
+                self.state_dir / "by_conv" / f"{conv_id}.json",
+                {"task_id": task_id, "task_dir": str(tdir)},
+            )
+        if done is not None:
+            swarmer.atomic_write_json(tdir / "DONE.json", done)
+        if stopped is not None:
+            swarmer.atomic_write_json(tdir / "STOPPED.json", stopped)
+        if report_md is not None:
+            swarmer.atomic_write_text(tdir / "report.md", report_md)
+        return tdir
+
+    def _call_tool(
+        self,
+        server: swarmer_mcp.SwarmerMcpServer,
+        name: str,
+        arguments: dict | None = None,
+        req_id: int = 1,
+    ) -> dict:
+        resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": {} if arguments is None else arguments},
+            }
+        )
+        self.assertIsNotNone(resp)
+        assert resp is not None
+        self.assertIn("result", resp, msg=f"unexpected error response: {resp}")
+        return resp["result"]
+
+    def _make_git_worktree_task(
+        self,
+        repo: Path,
+        task_id: str,
+        branch: str,
+        filename: str,
+        content: str,
+        *,
+        done_status: str | None = "ok",
+    ) -> tuple[Path, Path]:
+        wt_path = self.root / "worktrees" / task_id
+        wt_path.parent.mkdir(parents=True, exist_ok=True)
+        _git(repo, "worktree", "add", "-b", branch, str(wt_path))
+        (wt_path / filename).write_text(content, encoding="utf-8")
+        _git(wt_path, "add", filename)
+        _git(wt_path, "commit", "-m", f"add {filename}")
+        done = (
+            {
+                "schema_version": 1,
+                "task_id": task_id,
+                "status": done_status,
+                "summary": f"Added {filename}",
+            }
+            if done_status is not None
+            else None
+        )
+        tdir = self._create_task(
+            task_id,
+            f"conv-{task_id}",
+            cwd=repo,
+            extra_meta={
+                "git_repo_root": str(repo.resolve()),
+                "worktree_path": str(wt_path.resolve()),
+                "worktree_branch": branch,
+                "base_sha": _git(repo, "rev-parse", "HEAD"),
+            },
+            done=done,
+        )
+        return tdir, wt_path
+
+    def test_stdio_subprocess_handshake_and_stdout_purity(self) -> None:
+        requests = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18"},
+            },
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 4, "method": "resources/list"},
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "resources/read",
+                "params": {"uri": "ui://swarmer/dashboard.html"},
+            },
+        ]
+        stdin_payload = "".join(json.dumps(r) + "\n" for r in requests)
+        proc = subprocess.run(
+            [sys.executable, str(self.mcp_script)],
+            input=stdin_payload,
+            capture_output=True,
+            text=True,
+            cwd=str(self.root),  # neutral cwd verifies sys.path bootstrap
+            env=os.environ.copy(),
+            timeout=20,
+            check=True,
+        )
+        self.assertEqual(proc.stderr, "")
+        lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        # 5 responses expected; notifications/initialized MUST emit NO stdout line.
+        self.assertEqual(len(lines), 5, msg=proc.stdout)
+        parsed = [json.loads(ln) for ln in lines]
+        self.assertEqual([p["id"] for p in parsed], [1, 2, 3, 4, 5])
+
+        init_res = parsed[0]["result"]
+        self.assertEqual(init_res["protocolVersion"], "2025-06-18")
+        self.assertEqual(init_res["capabilities"], {"tools": {}, "resources": {}})
+        self.assertEqual(init_res["serverInfo"]["name"], "swarmer-dashboard")
+        self.assertEqual(init_res["serverInfo"]["version"], "1.6.0")
+
+        self.assertEqual(parsed[1]["result"], {})
+        tools = parsed[2]["result"]["tools"]
+        self.assertEqual(len(tools), 9)
+        resources = parsed[3]["result"]["resources"]
+        self.assertEqual(len(resources), 1)
+        self.assertEqual(resources[0]["uri"], "ui://swarmer/dashboard.html")
+        self.assertEqual(resources[0]["mimeType"], "text/html;profile=mcp-app")
+
+        contents = parsed[4]["result"]["contents"]
+        self.assertEqual(len(contents), 1)
+        html = contents[0]["text"]
+        self.assertEqual(contents[0]["mimeType"], "text/html;profile=mcp-app")
+        self.assertGreater(len(html.encode("utf-8")), 0)
+        self.assertLess(len(html.encode("utf-8")), 500 * 1024)
+
+        # --self-test flag emits valid JSON and exits 0.
+        st_proc = subprocess.run(
+            [sys.executable, str(self.mcp_script), "--self-test"],
+            capture_output=True,
+            text=True,
+            cwd=str(self.root),
+            env=os.environ.copy(),
+            timeout=15,
+            check=True,
+        )
+        st = json.loads(st_proc.stdout)
+        self.assertTrue(st["ok"])
+        self.assertEqual(st["tool_count"], 9)
+        self.assertEqual(st["resource_count"], 1)
+
+        # Stray print inside a tool handler is diverted to stderr, never stdout.
+        log_buf = io.StringIO()
+        out_buf = io.StringIO()
+        server = swarmer_mcp.SwarmerMcpServer(log_stream=log_buf)
+
+        def noisy_handler(_args: dict) -> dict:
+            print("NOISY_DEBUG_LINE")
+            return swarmer_mcp._tool_result("ok", {"ok": True})
+
+        with mock.patch.dict(swarmer_mcp._TOOL_HANDLERS, {"app_run_doctor": noisy_handler}):
+            in_buf = io.StringIO(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 9,
+                        "method": "tools/call",
+                        "params": {"name": "app_run_doctor", "arguments": {}},
+                    }
+                )
+                + "\n"
+            )
+            server.serve(in_buf, out_buf)
+        self.assertNotIn("NOISY_DEBUG_LINE", out_buf.getvalue())
+        self.assertIn("NOISY_DEBUG_LINE", log_buf.getvalue())
+        self.assertEqual(json.loads(out_buf.getvalue())["result"]["structuredContent"], {"ok": True})
+
+    def test_tool_meta_and_resource_contracts_and_env_override(self) -> None:
+        server = swarmer_mcp.SwarmerMcpServer(log_stream=io.StringIO())
+        tools_resp = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert tools_resp is not None
+        tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
+
+        open_meta = tools["open_dashboard"]["_meta"]
+        self.assertEqual(open_meta["ui"]["resourceUri"], "ui://swarmer/dashboard.html")
+        entrypoints = open_meta["com.google.antigravity/ui"]["entrypoints"]
+        by_type = {e["type"]: e for e in entrypoints}
+        self.assertIn("aux_pane", by_type)
+        self.assertTrue(by_type["aux_pane"]["hideFloatingComposer"])
+        self.assertIn("global", by_type)
+
+        app_tools = [name for name in tools if name.startswith("app_")]
+        self.assertEqual(len(app_tools), 8)
+        for name in app_tools:
+            self.assertEqual(tools[name]["_meta"]["ui"]["visibility"], ["app"], msg=name)
+
+        res_resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": {"uri": "ui://swarmer/dashboard.html"},
+            }
+        )
+        assert res_resp is not None
+        item = res_resp["result"]["contents"][0]
+        self.assertEqual(item["mimeType"], "text/html;profile=mcp-app")
+        html = item["text"]
+        html_bytes = html.encode("utf-8")
+        self.assertGreater(len(html_bytes), 100)
+        self.assertLess(len(html_bytes), 500 * 1024)
+        self.assertIsNone(re.search(r"<script\b[^>]*\bsrc\s*=", html, flags=re.IGNORECASE))
+        self.assertIsNone(
+            re.search(r"<link\b[^>]*\bhref\s*=\s*['\"]?https?:", html, flags=re.IGNORECASE)
+        )
+
+        # SWARMER_DASHBOARD_HTML valid override, missing, empty, and >10 MiB.
+        custom_html = self.root / "custom_dashboard.html"
+        custom_html.write_text("<!doctype html><html><body>CUSTOM_OK</body></html>", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"SWARMER_DASHBOARD_HTML": str(custom_html)}):
+            ov = server.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "resources/read",
+                    "params": {"uri": "ui://swarmer/dashboard.html"},
+                }
+            )
+            assert ov is not None
+            self.assertIn("CUSTOM_OK", ov["result"]["contents"][0]["text"])
+
+        with mock.patch.dict(os.environ, {"SWARMER_DASHBOARD_HTML": str(self.root / "missing.html")}):
+            miss = server.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "resources/read",
+                    "params": {"uri": "ui://swarmer/dashboard.html"},
+                }
+            )
+            assert miss is not None
+            self.assertEqual(miss["error"]["code"], -32002)
+
+        empty_html = self.root / "empty.html"
+        empty_html.write_text("", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"SWARMER_DASHBOARD_HTML": str(empty_html)}):
+            emp = server.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "resources/read",
+                    "params": {"uri": "ui://swarmer/dashboard.html"},
+                }
+            )
+            assert emp is not None
+            self.assertEqual(emp["error"]["code"], -32002)
+
+        big_html = self.root / "big.html"
+        with big_html.open("wb") as fh:
+            fh.truncate((10 * 1024 * 1024) + 1)
+        with mock.patch.dict(os.environ, {"SWARMER_DASHBOARD_HTML": str(big_html)}):
+            too_big = server.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "resources/read",
+                    "params": {"uri": "ui://swarmer/dashboard.html"},
+                }
+            )
+            assert too_big is not None
+            self.assertEqual(too_big["error"]["code"], -32603)
+
+    def test_open_dashboard_refresh_inspect_and_doctor(self) -> None:
+        server = swarmer_mcp.SwarmerMcpServer(log_stream=io.StringIO())
+        pk_a = swarmer_common.project_key("proj-a", str(self.workspace.resolve()))
+        pk_b = swarmer_common.project_key("proj-b", str(self.other_ws.resolve()))
+
+        huge_report = "# Report\n\n" + ("R" * 40_000)
+        self._create_task(
+            "t-a-done",
+            "c-a-done",
+            title="Project A Done",
+            cwd=self.workspace,
+            project_id="proj-a",
+            project_key=pk_a,
+            extra_meta={
+                "git_repo_root": str(self.workspace.resolve()),
+                "worktree_branch": "swarmer/t-a-done",
+                "worktree_path": str(self.root / "wt-a"),
+            },
+            done={
+                "schema_version": 1,
+                "status": "ok",
+                "summary": "Done A",
+                "files_changed": ["a.py", "b.py"],
+                "attestation": {"base_sha": "aaa111", "head_sha": "bbb222", "commits_added": 1},
+                "tokens": {
+                    "total_input_tokens": 1200,
+                    "total_output_tokens": 300,
+                    "total_cache_read_tokens": 9000,
+                    "total_compactions": 2,
+                },
+            },
+            report_md=huge_report,
+        )
+        self._create_task(
+            "t-b-run",
+            "c-b-run",
+            title="Project B Running",
+            cwd=self.other_ws,
+            project_id="proj-b",
+            project_key=pk_b,
+            extra_meta={"created_ts": time.time() - (10 * 86400)},
+        )
+
+        # open_dashboard({}) defaults to all_projects=True and concise <=12 line summary.
+        open_res = self._call_tool(server, "open_dashboard", {})
+        self.assertFalse(open_res["isError"])
+        summary_lines = open_res["content"][0]["text"].splitlines()
+        self.assertLessEqual(len(summary_lines), 12)
+        snap = open_res["structuredContent"]
+        self.assertEqual(snap["version"], "1.6.0")
+        self.assertTrue(snap["scope"]["all_projects"])
+        self.assertEqual({t["task_id"] for t in snap["tasks"]}, {"t-a-done", "t-b-run"})
+
+        # app_refresh scoped to project A, live=False (must not invoke RPC).
+        with mock.patch.object(swarmer_mcp, "live_conversation_snapshot") as live_mock:
+            ref_a = self._call_tool(
+                server,
+                "app_refresh",
+                {"all_projects": False, "project_id": "proj-a", "cwd": str(self.workspace), "live": False},
+            )
+            live_mock.assert_not_called()
+        snap_a = ref_a["structuredContent"]
+        self.assertFalse(snap_a["scope"]["all_projects"])
+        self.assertEqual([t["task_id"] for t in snap_a["tasks"]], ["t-a-done"])
+
+        # app_refresh with days window excludes 10-day-old task.
+        ref_days = self._call_tool(server, "app_refresh", {"all_projects": True, "days": 2, "live": False})
+        self.assertEqual([t["task_id"] for t in ref_days["structuredContent"]["tasks"]], ["t-a-done"])
+
+        # app_inspect_task on real fixture: report truncated <= 32768 chars, attestation, tokens, flags.
+        insp = self._call_tool(server, "app_inspect_task", {"task_id": "t-a-done"})
+        self.assertFalse(insp["isError"])
+        idata = insp["structuredContent"]
+        self.assertTrue(idata["ok"])
+        self.assertLessEqual(len(idata["report_md"]), swarmer_mcp.MAX_REPORT_CHARS)
+        self.assertTrue(idata["report_md"].endswith("...(truncated)"))
+        self.assertEqual(idata["attestation"]["head_sha"], "bbb222")
+        self.assertEqual(idata["files_changed"], ["a.py", "b.py"])
+        self.assertEqual(idata["tokens"]["active_tokens"], 1500)
+        self.assertEqual(idata["tokens"]["cache_read_tokens"], 9000)
+        self.assertEqual(idata["tokens"]["compactions"], 2)
+        self.assertTrue(idata["can_merge"])
+        self.assertFalse(idata["can_cancel"])
+
+        # Path-traversal / unsafe task_id rejection.
+        for bad_id in ("../secret", "a/b", "foo\\bar", "", ".leading", "has space", "a" * 129, "nonexistent"):
+            bad_res = self._call_tool(server, "app_inspect_task", {"task_id": bad_id})
+            self.assertTrue(bad_res["isError"], msg=f"expected error for {bad_id!r}")
+            self.assertFalse(bad_res["structuredContent"]["ok"], msg=f"expected ok=False for {bad_id!r}")
+
+        # app_run_doctor returns structured checks, warnings, errors.
+        doc_res = self._call_tool(server, "app_run_doctor", {"cwd": str(self.workspace), "all_targets": False})
+        self.assertFalse(doc_res["isError"])
+        doc = doc_res["structuredContent"]
+        self.assertIn("healthy", doc)
+        self.assertIsInstance(doc["checks"], list)
+        self.assertGreater(len(doc["checks"]), 0)
+        self.assertIsInstance(doc["warnings"], list)
+        self.assertIsInstance(doc["errors"], list)
+
+    def test_merge_dry_run_is_readonly_and_detects_conflicts(self) -> None:
+        server = swarmer_mcp.SwarmerMcpServer(log_stream=io.StringIO())
+        repo = self.root / "repo"
+        _init_git_repo(repo)
+        self._make_git_worktree_task(
+            repo, "t-merge-ff", "swarmer/t-merge-ff", "feature.txt", "hello ff\n"
+        )
+        head_before = _git(repo, "rev-parse", "HEAD")
+        branch_before = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+        status_before = _git(repo, "status", "--porcelain")
+
+        res = self._call_tool(server, "app_merge_dry_run", {"task_id": "t-merge-ff"})
+        self.assertFalse(res["isError"])
+        data = res["structuredContent"]
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["would_merge"])
+        self.assertFalse(data["already_merged"])
+        self.assertEqual(data["commits_ahead"], 1)
+        self.assertTrue(data["fast_forward_possible"])
+        self.assertFalse(data["conflict_detected"])
+        self.assertIn("feature.txt", data["diff_stat"])
+        self.assertEqual(data["branch"], "swarmer/t-merge-ff")
+        self.assertEqual(Path(data["target_repo"]).resolve(), repo.resolve())
+
+        # Main repo HEAD, branch, working tree MUST remain completely untouched.
+        self.assertEqual(_git(repo, "rev-parse", "HEAD"), head_before)
+        self.assertEqual(_git(repo, "rev-parse", "--abbrev-ref", "HEAD"), branch_before)
+        self.assertEqual(_git(repo, "status", "--porcelain"), status_before)
+        self.assertFalse((repo / "feature.txt").exists())
+
+        # Conflict case: modify README.md on both branch and main.
+        self._make_git_worktree_task(
+            repo, "t-merge-conf", "swarmer/t-merge-conf", "README.md", "# branch line\n"
+        )
+        (repo / "README.md").write_text("# main line\n", encoding="utf-8")
+        _git(repo, "add", "README.md")
+        _git(repo, "commit", "-m", "main README edit")
+        head_conf_before = _git(repo, "rev-parse", "HEAD")
+        status_conf_before = _git(repo, "status", "--porcelain")
+
+        cres = self._call_tool(server, "app_merge_dry_run", {"task_id": "t-merge-conf"})
+        cdata = cres["structuredContent"]
+        self.assertTrue(cdata["conflict_detected"])
+        self.assertFalse(cdata["would_merge"])
+        self.assertEqual(_git(repo, "rev-parse", "HEAD"), head_conf_before)
+        self.assertEqual(_git(repo, "status", "--porcelain"), status_conf_before)
+        self.assertFalse((repo / ".git" / "MERGE_HEAD").exists())
+
+    def test_cancel_task_queued_flag_injection_and_guards(self) -> None:
+        server = swarmer_mcp.SwarmerMcpServer(log_stream=io.StringIO())
+
+        # 1. Queued task cancelled cleanly even with reason starting with '-'.
+        t_q = self._create_task(
+            "t-q-cancel",
+            "",
+            extra_meta={"queued": True, "launched": False, "state": "queued"},
+        )
+        tr_q = _write_transcript(self.app_data, "conv-q-keep", [{"type": "PLANNER_RESPONSE"}])
+        flag_reason = "-f --force abort reason"
+        res_q = self._call_tool(server, "app_cancel_task", {"task_id": "t-q-cancel", "reason": flag_reason})
+        self.assertFalse(res_q["isError"], msg=res_q)
+        self.assertTrue(res_q["structuredContent"]["ok"])
+        stopped = swarmer.read_json(t_q / "STOPPED.json")
+        self.assertEqual(stopped["error_class"], "cancelled")
+        self.assertEqual(stopped["reason"], "user_cancelled")
+        self.assertEqual(stopped["error"], flag_reason)
+        self.assertTrue(tr_q.exists())
+
+        # 2. Completed task (DONE.json present) refused safely; transcript untouched.
+        t_done = self._create_task(
+            "t-done-refuse",
+            "conv-done-refuse",
+            done={"schema_version": 1, "status": "ok", "summary": "already finished"},
+        )
+        tr_done = _write_transcript(self.app_data, "conv-done-refuse", [{"type": "PLANNER_RESPONSE"}])
+        res_done = self._call_tool(server, "app_cancel_task", {"task_id": "t-done-refuse"})
+        self.assertTrue(res_done["isError"])
+        self.assertFalse(res_done["structuredContent"]["ok"])
+        self.assertTrue((t_done / "DONE.json").exists())
+        self.assertFalse((t_done / "STOPPED.json").exists())
+        self.assertTrue(tr_done.exists())
+
+        # 3. Caller-self guard refusal via ANTIGRAVITY_CONVERSATION_ID; transcript untouched.
+        t_self = self._create_task("t-self-guard", "conv-self-1")
+        tr_self = _write_transcript(self.app_data, "conv-self-1", [{"type": "PLANNER_RESPONSE"}])
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-self-1"}):
+            res_self = self._call_tool(server, "app_cancel_task", {"task_id": "t-self-guard"})
+        self.assertTrue(res_self["isError"])
+        self.assertFalse(res_self["structuredContent"]["ok"])
+        self.assertFalse((t_self / "STOPPED.json").exists())
+        self.assertTrue(tr_self.exists())
+
+    def test_cleanup_done_dry_run_and_safe_non_force(self) -> None:
+        server = swarmer_mcp.SwarmerMcpServer(log_stream=io.StringIO())
+        repo = self.root / "cleanup-repo"
+        _init_git_repo(repo)
+
+        t_clean, wt_clean = self._make_git_worktree_task(
+            repo, "t-wt-clean", "swarmer/t-wt-clean", "clean.txt", "clean\n"
+        )
+        t_dirty, wt_dirty = self._make_git_worktree_task(
+            repo, "t-wt-dirty", "swarmer/t-wt-dirty", "dirty_base.txt", "merged\n"
+        )
+        t_unmerged, wt_unmerged = self._make_git_worktree_task(
+            repo, "t-wt-unmerged", "swarmer/t-wt-unmerged", "unmerged.txt", "unmerged\n"
+        )
+        _git(repo, "merge", "--ff-only", "swarmer/t-wt-clean")
+        _git(repo, "merge", "--no-ff", "-m", "merge dirty_base", "swarmer/t-wt-dirty")
+        (wt_dirty / "uncommitted.txt").write_text("do not delete\n", encoding="utf-8")
+
+        # Dry-run leaves all worktrees intact.
+        dr = self._call_tool(server, "app_cleanup_done", {"dry_run": True, "cwd": str(repo)})
+        self.assertFalse(dr["isError"])
+        dr_data = dr["structuredContent"]
+        self.assertTrue(dr_data["dry_run"])
+        self.assertTrue(dr_data["ok"])
+        self.assertEqual([c["task_id"] for c in dr_data["candidates"]], ["t-wt-clean"])
+        self.assertEqual(dr_data["cleaned"], [])
+        self.assertEqual({s["task_id"] for s in dr_data["skipped"]}, {"t-wt-dirty", "t-wt-unmerged"})
+        self.assertTrue(wt_clean.exists())
+        self.assertTrue(wt_dirty.exists())
+        self.assertTrue(wt_unmerged.exists())
+
+        # Actual cleanup removes ONLY clean merged worktree and refuses dirty/unmerged.
+        real = self._call_tool(server, "app_cleanup_done", {"dry_run": False, "cwd": str(repo)})
+        self.assertFalse(real["isError"])
+        rdata = real["structuredContent"]
+        self.assertFalse(rdata["dry_run"])
+        self.assertTrue(rdata["ok"])
+        self.assertEqual([c["task_id"] for c in rdata["cleaned"]], ["t-wt-clean"])
+        self.assertEqual({s["task_id"] for s in rdata["skipped"]}, {"t-wt-dirty", "t-wt-unmerged"})
+        self.assertFalse(wt_clean.exists())
+        self.assertTrue(wt_dirty.exists())
+        self.assertTrue(wt_unmerged.exists())
+        self.assertTrue(bool(swarmer.read_json(t_clean / "meta.json").get("worktree_cleaned_at")))
+        self.assertIsNone(swarmer.read_json(t_dirty / "meta.json").get("worktree_cleaned_at"))
+        self.assertIsNone(swarmer.read_json(t_unmerged / "meta.json").get("worktree_cleaned_at"))
+
+    def test_pin_and_unpin_invariant_roundtrip_and_no_double_hash(self) -> None:
+        server = swarmer_mcp.SwarmerMcpServer(log_stream=io.StringIO())
+
+        # Pin using cwd.
+        p1 = self._call_tool(server, "app_pin_invariant", {"rule": "Never force push main", "cwd": str(self.workspace)})
+        self.assertFalse(p1["isError"])
+        d1 = p1["structuredContent"]
+        self.assertTrue(d1["ok"])
+        self.assertTrue(d1["added"])
+        pkey = d1["project_key"]
+        inv_path = self.state_dir / "projects" / pkey / "invariants.md"
+        self.assertTrue(inv_path.exists())
+        self.assertIn("Never force push main", inv_path.read_text(encoding="utf-8"))
+
+        # Duplicate pin is idempotent.
+        pdup = self._call_tool(server, "app_pin_invariant", {"rule": "never force push main", "cwd": str(self.workspace)})
+        self.assertFalse(pdup["isError"])
+        self.assertFalse(pdup["structuredContent"]["added"])
+
+        # Pin using an already-hashed dir-<12hex> project_id MUST NOT double-hash!
+        hashed_key = "dir-abcdef123456"
+        p_hash = self._call_tool(
+            server,
+            "app_pin_invariant",
+            {"rule": "Keep dashboard bundle self-contained", "project_id": hashed_key},
+        )
+        self.assertFalse(p_hash["isError"])
+        self.assertEqual(p_hash["structuredContent"]["project_key"], hashed_key)
+        self.assertIn(
+            "Keep dashboard bundle self-contained",
+            (self.state_dir / "projects" / hashed_key / "invariants.md").read_text(encoding="utf-8"),
+        )
+
+        # Reject empty and >500-char rules.
+        for bad_rule in ("   ", "x" * 501):
+            rb = self._call_tool(server, "app_pin_invariant", {"rule": bad_rule, "project_key": pkey})
+            self.assertTrue(rb["isError"])
+            self.assertFalse(rb["structuredContent"]["ok"])
+
+        # Add second rule, unpin #1 by integer index, then #1 by text substring.
+        self._call_tool(server, "app_pin_invariant", {"rule": "Always run unittest", "project_key": pkey})
+        u1 = self._call_tool(server, "app_unpin_invariant", {"target": 1, "project_key": pkey})
+        self.assertFalse(u1["isError"])
+        self.assertEqual(u1["structuredContent"]["removed"], ["Never force push main"])
+        self.assertEqual(u1["structuredContent"]["invariants"], ["Always run unittest"])
+
+        u2 = self._call_tool(server, "app_unpin_invariant", {"target": "unittest", "project_key": pkey})
+        self.assertFalse(u2["isError"])
+        self.assertEqual(u2["structuredContent"]["removed"], ["Always run unittest"])
+        self.assertEqual(u2["structuredContent"]["invariants"], [])
+        self.assertFalse(inv_path.exists())
+
+    def test_dag_serialization_and_payload_bounds(self) -> None:
+        server = swarmer_mcp.SwarmerMcpServer(log_stream=io.StringIO())
+        ext_task_id = "ext-seed-1"
+        self._create_task(
+            ext_task_id,
+            "conv-ext-1",
+            done={"schema_version": 1, "status": "ok", "summary": "external done"},
+        )
+
+        def fake_spawn(**kw):
+            tid = kw["existing_task_id"]
+            self._create_task(
+                tid,
+                f"c-{tid}",
+                title=kw.get("title", tid),
+                extra_meta={"queued": False, "launched": True, "state": "active"},
+            )
+            return 0
+
+        res, rc = swarmer_chain.execute_chain_run(
+            {
+                "name": "dag-test",
+                "steps": [
+                    {"id": "prep", "title": "Prep", "mode": "single", "depends_on": [ext_task_id], "brief": "p"},
+                    {"id": "part_a", "title": "Part A", "mode": "single", "depends_on": ["prep"], "brief": "a"},
+                    {"id": "part_b", "title": "Part B", "mode": "single", "depends_on": ["prep"], "brief": "b"},
+                    {"id": "merge", "title": "Merge", "mode": "single", "depends_on": ["part_a", "part_b"], "brief": "m"},
+                ],
+            },
+            cwd=str(self.workspace),
+            project_id="proj-v16",
+            start_watcher=False,
+            spawn_fn=fake_spawn,
+        )
+        self.assertEqual(rc, 0)
+        cid = res["chain_id"]
+
+        snap = self._call_tool(server, "app_refresh", {"all_projects": True})["structuredContent"]
+        chain_map = {c["chain_id"]: c for c in snap["chains"]}
+        self.assertIn(cid, chain_map)
+        ch = chain_map[cid]
+        self.assertEqual(ch["layers"], [["prep"], ["part_a", "part_b"], ["merge"]])
+        node_ids = {n["id"] for n in ch["nodes"]}
+        self.assertEqual(node_ids, {"prep", "part_a", "part_b", "merge"})
+        edge_set = {(e["from"], e["to"], e["kind"]) for e in ch["edges"]}
+        self.assertIn((ext_task_id, "prep", "external"), edge_set)
+        self.assertIn(("prep", "part_a", "depends_on"), edge_set)
+        self.assertIn(("prep", "part_b", "depends_on"), edge_set)
+        self.assertIn(("part_a", "merge", "depends_on"), edge_set)
+        self.assertIn(("part_b", "merge", "depends_on"), edge_set)
+        self.assertIn("usage", ch)
+
+        # Populate >50 tasks (with huge titles/reports), >20 chains, >20 memory entries, and huge invariants.
+        pkey = swarmer_common.project_key("proj-v16", str(self.workspace.resolve()))
+        for i in range(60):
+            self._create_task(
+                f"t-bulk-{i:03d}",
+                f"c-bulk-{i:03d}",
+                title=f"Bulk task {i} " + ("T" * 1500),
+                project_key=pkey,
+                extra_meta={"created_ts": time.time() - i},
+                done={"schema_version": 1, "status": "ok", "summary": "S" * 2000},
+                report_md="H" * 50_000,
+            )
+        croot = self.state_dir / "chains"
+        croot.mkdir(parents=True, exist_ok=True)
+        for i in range(25):
+            swarmer.atomic_write_json(
+                croot / f"chain-bulk-{i:03d}.json",
+                {
+                    "chain_id": f"chain-bulk-{i:03d}",
+                    "name": f"bulk-chain-{i} " + ("C" * 300),
+                    "project_key": pkey,
+                    "cwd": str(self.workspace.resolve()),
+                    "created_ts": time.time() - i,
+                    "created_at": swarmer_common.now_iso(),
+                    "layers": [["s1"]],
+                    "steps": [{"id": "s1", "title": "S" * 300, "task_id": f"t-bulk-{i:03d}", "depends_on": [], "layer": 0}],
+                },
+            )
+        pdir = self.state_dir / "projects" / pkey
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "invariants.md").write_text(
+            "".join(f"- Invariant {i} " + ("I" * 5000) + "\n" for i in range(200)),
+            encoding="utf-8",
+        )
+        (pdir / "memory.md").write_text(
+            "".join(f"- Memory {i} " + ("M" * 2000) + "\n" for i in range(30)),
+            encoding="utf-8",
+        )
+
+        big_snap = self._call_tool(server, "app_refresh", {"all_projects": True})["structuredContent"]
+        self.assertLessEqual(len(big_snap["tasks"]), 50)
+        self.assertLessEqual(len(big_snap["chains"]), 20)
+        self.assertLessEqual(len(big_snap["memory_entries"]), 20)
+        raw_bytes = json.dumps(big_snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.assertLess(len(raw_bytes), 700_000)
+        self.assertTrue(big_snap.get("truncated"))
+
+    def test_protocol_error_handling_and_silent_notifications(self) -> None:
+        server = swarmer_mcp.SwarmerMcpServer(log_stream=io.StringIO())
+
+        # Malformed JSON -> -32700 parse error.
+        parse_err = json.loads(server.handle_raw_line("{not valid json") or "{}")
+        self.assertEqual(parse_err["error"]["code"], -32700)
+        self.assertIsNone(parse_err["id"])
+
+        # Blank line ignored silently.
+        self.assertIsNone(server.handle_raw_line("   \n"))
+
+        # Invalid requests -> -32600.
+        for bad_req in (
+            [],
+            "hello",
+            {"jsonrpc": "1.0", "id": 1, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 2},
+            {"jsonrpc": "2.0", "id": True, "method": "ping"},
+        ):
+            resp = server.handle_request(bad_req)
+            assert resp is not None
+            self.assertEqual(resp["error"]["code"], -32600, msg=f"req={bad_req!r}")
+
+        # Unknown method -> -32601.
+        um = server.handle_request({"jsonrpc": "2.0", "id": 3, "method": "no/such/method"})
+        assert um is not None
+        self.assertEqual(um["error"]["code"], -32601)
+
+        # Unknown tool -> -32602.
+        ut = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "no_such_tool", "arguments": {}},
+            }
+        )
+        assert ut is not None
+        self.assertEqual(ut["error"]["code"], -32602)
+
+        # Bad params / invalid arg types -> -32602.
+        bad_param_reqs = [
+            {"jsonrpc": "2.0", "id": 10, "method": "ping", "params": ["not-dict"]},
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "app_refresh", "arguments": []}},
+            {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"arguments": {}}},
+            {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "app_refresh", "arguments": {"days": -1}}},
+            {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "app_refresh", "arguments": {"live": "yes"}}},
+            {"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "app_cleanup_done", "arguments": {"dry_run": "no"}}},
+            {"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "app_inspect_task", "arguments": {"task_id": 123}}},
+            {"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "app_pin_invariant", "arguments": {"rule": 99}}},
+            {"jsonrpc": "2.0", "id": 18, "method": "tools/call", "params": {"name": "app_unpin_invariant", "arguments": {"target": True}}},
+        ]
+        for breq in bad_param_reqs:
+            resp = server.handle_request(breq)
+            assert resp is not None
+            self.assertEqual(resp["error"]["code"], -32602, msg=f"req={breq!r}")
+
+        # Unknown resource URI -> -32002.
+        ur = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "resources/read",
+                "params": {"uri": "ui://swarmer/does-not-exist.html"},
+            }
+        )
+        assert ur is not None
+        self.assertEqual(ur["error"]["code"], -32002)
+
+        # Notifications produce NO response.
+        for notif in (
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 99}},
+            {"jsonrpc": "2.0", "id": 21, "method": "notifications/custom"},
+            {"jsonrpc": "2.0", "method": "ping"},
+        ):
+            self.assertIsNone(server.handle_request(notif), msg=f"notif={notif!r}")
 
 
 if __name__ == "__main__":

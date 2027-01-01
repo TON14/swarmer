@@ -1,0 +1,16 @@
+{
+  "name": "swarmer-dashboard-ui",
+  "version": "1.6.0",
+  "private": true,
+  "type": "module",
+  "description": "Single-file MCP App dashboard bundle for Swarmer Mission Control",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}
