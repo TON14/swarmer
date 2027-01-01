@@ -2,7 +2,7 @@
   "name": "swarmer",
   "displayName": "Swarmer — Mega-Coordinator",
   "description": "Keep one clean Mega-Coordinator chat while delegating work to fresh Gemini Helium (XHigh) subagents and isolated Swarm sessions with SHA-bound attestation, nested worktrees, 429 recovery, live pulse, safe post-idle auto-archiving, and hybrid remote targets.",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "homepage": "https://github.com/TON14/swarmer",
   "repository": "https://github.com/TON14/swarmer",
   "logo": "assets/logo.svg",

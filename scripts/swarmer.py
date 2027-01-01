@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Swarmer CLI v1.1 — Mega-Coordinator orchestrator for Google Antigravity.
+"""Swarmer CLI v1.2 — Mega-Coordinator orchestrator for Google Antigravity.
 
 Features:
 - Fresh isolated Antigravity sessions (Swarm or single-agent) on exact models
@@ -171,24 +171,42 @@ def apply_keep_last_archive(
     pkey: str,
     keep_last: int,
     *,
+    policy_mode: str = "ok",
     wait_idle_seconds: float = 0.0,
 ) -> list[str]:
-    """Keep the newest `keep_last` completed archive-eligible local tasks visible
+    """Keep the newest `keep_last` finished archive-eligible local tasks visible
     in the sidebar and safely archive older idle ones."""
+    eff_policy = (policy_mode or "off").strip().lower()
+    if eff_policy == "off":
+        return []
     eligible: list[tuple[float, Path, dict[str, Any]]] = []
     for tdir in tasks_dir().iterdir():
         if not tdir.is_dir():
             continue
         meta = read_json(tdir / "meta.json")
-        done = read_json(tdir / "DONE.json")
-        if not meta or not done:
+        if not meta:
             continue
         if meta.get("project_key") != pkey or meta.get("execution_target", "local") != "local":
             continue
         if meta.get("archived_at"):
             continue
-        policy = str(meta.get("auto_archive") or "ok")
-        if not (meta.get("archive_pending") or done.get("archive_pending") or should_auto_archive(policy, str(done.get("status") or ""))):
+        task_policy = str(meta.get("auto_archive") or eff_policy).strip().lower()
+        if task_policy == "off":
+            continue
+        done = read_json(tdir / "DONE.json")
+        stopped = read_json(tdir / "STOPPED.json")
+        if done is not None:
+            effective_mode = "all" if eff_policy == "all" else task_policy
+            if not (
+                done.get("archive_pending") is True
+                or meta.get("archive_pending") is True
+                or should_auto_archive(effective_mode, str(done.get("status") or ""))
+            ):
+                continue
+        elif stopped is not None:
+            if not (eff_policy == "all" or task_policy == "all"):
+                continue
+        else:
             continue
         eligible.append((float(meta.get("created_ts") or 0.0), tdir, meta))
 
@@ -205,9 +223,12 @@ def apply_keep_last_archive(
 def sweep_pending_archives(pkey: str, cfg: dict[str, Any]) -> list[str]:
     """Opportunistically archive any finished tasks whose `archive_pending` is set and are now idle."""
     policy = resolve_archive_policy(cfg)
+    mode = policy["auto_archive"]
+    if mode == "off":
+        return []
     keep_last = int(policy.get("auto_archive_keep_last") or 0)
     if keep_last > 0:
-        return apply_keep_last_archive(pkey, keep_last, wait_idle_seconds=0.0)
+        return apply_keep_last_archive(pkey, keep_last, policy_mode=mode, wait_idle_seconds=0.0)
     archived_ids: list[str] = []
     for tdir in sorted(tasks_dir().iterdir()):
         if not tdir.is_dir():
@@ -1063,7 +1084,10 @@ def cmd_complete(args: argparse.Namespace) -> int:
     commits_added = git_commits_since(effective_repo, base_sha, head_sha) if (in_git and effective_repo and base_sha and head_sha) else 0
     dirty_files = git_dirty_files(effective_repo) if in_git and effective_repo else []
     new_dirty_files = sorted(set(dirty_files) - base_dirty_set)
-    actual_files_changed = git_changed_files_since(effective_repo, base_sha) if in_git and effective_repo else []
+    raw_actual_files = git_changed_files_since(effective_repo, base_sha) if in_git and effective_repo else []
+    actual_files_changed = (
+        sorted(set(raw_actual_files) - base_dirty_set) if meta.get("access") == "ro" else raw_actual_files
+    )
     claimed_files = [f.strip() for f in (args.files or "").split(",") if f.strip()]
 
     cid = meta["conversation_id"]
@@ -1256,11 +1280,12 @@ def cmd_complete(args: argparse.Namespace) -> int:
     archive_policy = resolve_archive_policy(cfg, cli_auto_archive=meta.get("auto_archive") or None)
     if args.no_archive:
         want_archive = False
+        meta["auto_archive"] = "off"
     elif args.archive:
         want_archive = True
     else:
         want_archive = should_auto_archive(archive_policy["auto_archive"], args.status)
-    keep_last = int(meta.get("auto_archive_keep_last", archive_policy["auto_archive_keep_last"]) or 0)
+    keep_last = int(archive_policy["auto_archive_keep_last"] or 0)
 
     done_payload["archive_pending"] = want_archive
     done_payload["archived"] = False
@@ -1282,9 +1307,18 @@ def cmd_complete(args: argparse.Namespace) -> int:
 
     archived_now = False
     archive_deferred = False
+    archived_older: list[str] = []
     if want_archive and meta.get("execution_target", "local") == "local":
-        if keep_last > 0 and pkey:
-            apply_keep_last_archive(pkey, keep_last, wait_idle_seconds=0.0)
+        if keep_last > 0 and pkey and not args.archive:
+            archived_older = apply_keep_last_archive(
+                pkey,
+                keep_last,
+                policy_mode=archive_policy["auto_archive"],
+                wait_idle_seconds=0.0,
+            )
+            if archived_older:
+                done_payload["auto_archived_older"] = archived_older
+                atomic_write_json(tdir / "DONE.json", done_payload)
             archive_deferred = True
         else:
             current_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
@@ -1307,6 +1341,7 @@ def cmd_complete(args: argparse.Namespace) -> int:
                 "status": args.status,
                 "archived": archived_now,
                 "archive_deferred": archive_deferred,
+                "archived_older": archived_older,
                 "attestation": attestation,
             },
             ensure_ascii=False,
@@ -1355,20 +1390,29 @@ def cmd_wait(args: argparse.Namespace) -> int:
                 workspace_root = Path(meta.get("cwd") or os.getcwd()).resolve()
                 cfg, _ = load_project_config(workspace_root)
                 pol = resolve_archive_policy(cfg, cli_auto_archive=meta.get("auto_archive") or None)
-                keep_last = int(meta.get("auto_archive_keep_last", pol["auto_archive_keep_last"]) or 0)
-                want = bool(
-                    done_obj.get("archive_pending")
-                    or meta.get("archive_pending")
-                    or should_auto_archive(pol["auto_archive"], str(done_obj.get("status") or "ok"))
-                )
+                keep_last = int(pol["auto_archive_keep_last"] or 0)
+                if str(meta.get("auto_archive") or "").lower() == "off":
+                    want = False
+                elif "archive_pending" in done_obj:
+                    want = bool(done_obj["archive_pending"])
+                elif "archive_pending" in meta:
+                    want = bool(meta["archive_pending"])
+                else:
+                    want = should_auto_archive(pol["auto_archive"], str(done_obj.get("status") or "ok"))
                 if want:
                     if keep_last > 0 and meta.get("project_key"):
                         archived_old = apply_keep_last_archive(
-                            meta["project_key"], keep_last, wait_idle_seconds=0.0
+                            meta["project_key"],
+                            keep_last,
+                            policy_mode=pol["auto_archive"],
+                            wait_idle_seconds=0.0,
                         )
-                        if archived_old:
+                        combined_archived = list(
+                            dict.fromkeys(list(done_obj.get("auto_archived_older") or []) + archived_old)
+                        )
+                        if combined_archived:
                             archived_note = (
-                                f"\n> [Swarmer Sidebar] Auto-archived {len(archived_old)} older "
+                                f"\n> [Swarmer Sidebar] Auto-archived {len(combined_archived)} older "
                                 f"session(s) (keeping newest {keep_last} visible)."
                             )
                     elif not meta.get("archived_at"):
@@ -2054,7 +2098,7 @@ def cmd_models(_args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="swarmer",
-        description="Swarmer v1.1 Mega-Coordinator CLI for Google Antigravity.",
+        description="Swarmer v1.2 Mega-Coordinator CLI for Google Antigravity.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 

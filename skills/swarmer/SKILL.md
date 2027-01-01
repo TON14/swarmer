@@ -114,11 +114,12 @@ Key flags (`v1.1`):
   back into `wait`.
 - `--strict-sync`: blocks spawn if any configured remote `sync_files` drifted.
 - `--auto-archive ok|all|off` / `--keep-open`: controls sidebar hygiene after
-  completion (default is `ok`: successful sessions are safely auto-archived
-  *after* reaching `RUN_STATE_IDLE` so the left sidebar stays clean while the
-  clickable `conversation://<id>` link still works; failed/blocked sessions
-  stay visible unless `all` is configured). Pass `--keep-open` to pin a
-  specific session in the sidebar.
+  completion (default is `ok` with `auto_archive_keep_last: 10`: the 10 newest
+  successful sessions per project stay visible in the sidebar, and older ones
+  are safely auto-archived *after* reaching `RUN_STATE_IDLE` while clickable
+  `conversation://<id>` links still work; failed/blocked sessions stay visible
+  unless `all` is configured). Pass `--keep-open` to pin a specific session in
+  the sidebar.
 
 ### Step C: Background Reactive Wait (Zero Polling Tokens!)
 
@@ -181,11 +182,11 @@ When `spawn` or `wait` finishes:
   `python3 "<SWARMER_CLI>" memory show` / `memory pin "<rule>"` / `memory unpin "<idx-or-text>"` / `memory add "<note>"`
 - **Inspect one task:** `python3 "<SWARMER_CLI>" inspect <task_id>`
 - **Cooldown management:** `python3 "<SWARMER_CLI>" cooldown show` / `cooldown clear`
-- **Auto-archive settings (global default `ok`):**
+- **Auto-archive settings (global defaults `auto_archive: ok`, `auto_archive_keep_last: 10`):**
   `python3 "<SWARMER_CLI>" config show` /
   `config set auto_archive ok|all|off` /
-  `config set auto_archive_keep_last 3` /
+  `config set auto_archive_keep_last 10` /
   `config set auto_archive_on_resume true|false`
 - **Tidy existing sidebar sessions:**
   `python3 "<SWARMER_CLI>" archive --all --all-projects --dry-run` /
-  `archive --all --keep-last 3` / `archive --done` / `archive --stopped --older-than 2`
+  `archive --all --keep-last 10` / `archive --done` / `archive --stopped --older-than 2`

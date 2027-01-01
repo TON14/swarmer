@@ -22,7 +22,7 @@ VALID_AUTO_ARCHIVE_MODES = ("ok", "all", "off")
 DEFAULT_USER_CONFIG: dict[str, Any] = {
     "auto_archive": "ok",
     "auto_archive_on_resume": True,
-    "auto_archive_keep_last": 0,
+    "auto_archive_keep_last": 10,
 }
 
 DEFAULT_MODEL = "gemini-helium-xhigh"

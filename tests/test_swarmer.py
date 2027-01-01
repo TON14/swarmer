@@ -897,13 +897,13 @@ class TestSwarmerV11(unittest.TestCase):
         self.assertIn("I fixed everything!", stopped["last_assistant_text"])
 
     def test_auto_archive_policy_config_safe_post_idle_and_keep_last(self) -> None:
-        # 1. Default policy is `ok`
+        # 1. Default policy is `ok` with `keep_last = 10`
         rc, out, _ = _run_cli(["config", "show", "--cwd", str(self.workspace)])
         self.assertEqual(rc, 0)
         cfg_data = json.loads(out)
         self.assertEqual(cfg_data["effective"]["auto_archive"], "ok")
         self.assertTrue(cfg_data["effective"]["auto_archive_on_resume"])
-        self.assertEqual(cfg_data["effective"]["auto_archive_keep_last"], 0)
+        self.assertEqual(cfg_data["effective"]["auto_archive_keep_last"], 10)
 
         # 2. Config set/reset + precedence (.swarmer.json overrides user config)
         rc_s, _, _ = _run_cli(["config", "set", "auto_archive", "all"])
@@ -962,7 +962,7 @@ class TestSwarmerV11(unittest.TestCase):
             self.assertIn("auto-archived", out_wt)
             self.assertTrue(swarmer.read_json(self.state_dir / "tasks" / tid / "DONE.json")["archived"])
 
-        # 4. --keep-open prevents auto-archive; blocked status under `ok` stays unarchived
+        # 4. --keep-open and complete --no-archive prevent auto-archive; blocked status under `ok` stays unarchived
         archived_calls.clear()
         seq = {"n": 10}
 
@@ -989,6 +989,14 @@ class TestSwarmerV11(unittest.TestCase):
             _run_cli(["wait", t_keep, "--poll", "1"])
             self.assertEqual(archived_calls, [])
 
+            _, o_noar, _ = _run_cli(
+                ["spawn", "--title", "No archive on complete", "--mode", "single", "--cwd", str(self.workspace), "--brief", "x"]
+            )
+            t_noar = json.loads(o_noar)["task_id"]
+            _run_cli(["complete", t_noar, "--status", "ok", "--no-archive", "--summary", "ok"])
+            _run_cli(["wait", t_noar, "--poll", "1"])
+            self.assertEqual(archived_calls, [])
+
             _, o_blk, _ = _run_cli(
                 ["spawn", "--title", "Blocked task", "--mode", "single", "--cwd", str(self.workspace), "--brief", "x"]
             )
@@ -997,7 +1005,7 @@ class TestSwarmerV11(unittest.TestCase):
             _run_cli(["wait", t_blk, "--poll", "1"])
             self.assertEqual(archived_calls, [])
 
-        # 5. keep_last = 2 keeps 2 newest completed tasks and archives older ones
+        # 5. keep_last = 2 keeps 2 newest completed tasks and archives older ones (and surfaces in wait)
         (self.workspace / ".swarmer.json").write_text(
             json.dumps({"auto_archive": "ok", "auto_archive_keep_last": 2}), encoding="utf-8"
         )
@@ -1020,6 +1028,19 @@ class TestSwarmerV11(unittest.TestCase):
             self.assertIn(tids[0]["conversation_id"], archived_calls)
             self.assertNotIn(tids[1]["conversation_id"], archived_calls)
             self.assertNotIn(tids[2]["conversation_id"], archived_calls)
+            rc_wlast, out_wlast, _ = _run_cli(["wait", tids[2]["task_id"], "--poll", "1"])
+            self.assertEqual(rc_wlast, 0)
+            self.assertIn("Auto-archived 1 older", out_wlast)
+            self.assertIn("keeping newest 2 visible", out_wlast)
+
+            # 6. auto_archive: off MUST NOT sweep even when auto_archive_keep_last > 0
+            (self.workspace / ".swarmer.json").write_text(
+                json.dumps({"auto_archive": "off", "auto_archive_keep_last": 1}), encoding="utf-8"
+            )
+            archived_calls.clear()
+            rc_st, _, _ = _run_cli(["status", "--cwd", str(self.workspace)])
+            self.assertEqual(rc_st, 0)
+            self.assertEqual(archived_calls, [])
 
         rc_rst, _, _ = _run_cli(["config", "reset"])
         self.assertEqual(rc_rst, 0)
