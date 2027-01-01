@@ -29,6 +29,7 @@ import swarmer_common  # noqa: E402
 import swarmer_git  # noqa: E402
 import swarmer_ops  # noqa: E402
 import swarmer_remote  # noqa: E402
+import swarmer_templates  # noqa: E402
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -3321,7 +3322,7 @@ print(json.dumps({{"conversation_id": "rem-c2", "result": "ro check"}}))
     def test_ci_workflow_and_plugin_manifest_v13(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         plugin = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.4.0")
+        self.assertEqual(plugin["version"], "1.5.0")
 
         ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertNotIn("\t", ci_text)
@@ -5966,6 +5967,1334 @@ class TestSwarmerChains(unittest.TestCase):
         self.assertEqual(rc_any, 0, msg=err_any)
         self.assertIn("FAST_FIRST", out_any)
         self.assertIn("queued", out_any)
+
+
+class TestSwarmerTemplatesAndBudgets(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state_dir = self.root / "state"
+        self.app_data = self.root / "appdata"
+        self.workspace = self.root / "ws"
+        self.workspace.mkdir(parents=True)
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "SWARMER_STATE_DIR": str(self.state_dir),
+                "SWARMER_NO_DETACH": "1",
+                "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
+                "ANTIGRAVITY_PROJECT_ID": "proj-v15",
+                "ANTIGRAVITY_CONVERSATION_ID": "coord-main-v15",
+                "ANTIGRAVITY_LS_ADDRESS": "localhost:9999",
+                "ANTIGRAVITY_CSRF_TOKEN": "test-token",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+
+    def tearDown(self) -> None:
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def _create_task(
+        self,
+        task_id: str,
+        conv_id: str,
+        *,
+        title: str | None = None,
+        extra_meta: dict | None = None,
+    ) -> Path:
+        tdir = self.state_dir / "tasks" / task_id
+        tdir.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "task_id": task_id,
+            "title": title or task_id,
+            "conversation_id": conv_id,
+            "execution_target": "local",
+            "project_id": "proj-v15",
+            "project_key": swarmer_common.project_key("proj-v15", str(self.workspace.resolve())),
+            "cwd": str(self.workspace.resolve()),
+            "mode": "single",
+            "access": "rw",
+            "model": "gemini-helium-xhigh",
+            "created_ts": time.time(),
+            "created_at": swarmer_common.now_iso(),
+        }
+        if extra_meta:
+            meta.update(extra_meta)
+        swarmer.atomic_write_json(tdir / "meta.json", meta)
+        if conv_id:
+            swarmer.atomic_write_json(
+                self.state_dir / "by_conv" / f"{conv_id}.json",
+                {"task_id": task_id, "task_dir": str(tdir)},
+            )
+        return tdir
+
+    def _write_tpl(self, base_dir: Path, name: str, doc: dict | str) -> Path:
+        base_dir.mkdir(parents=True, exist_ok=True)
+        p = base_dir / f"{name}.json"
+        if isinstance(doc, str):
+            p.write_text(doc, encoding="utf-8")
+        else:
+            p.write_text(json.dumps(doc), encoding="utf-8")
+        return p
+
+    def test_builtin_templates_render_valid_dags(self) -> None:
+        expected_layers = {
+            "research-implement": [["research"], ["implement"]],
+            "plan-build-verify": [["plan"], ["build"], ["verify"]],
+            "fanout-integrate": [["track_part_a", "track_part_b"], ["integrate"]],
+            "audit-fix-reaudit": [["audit"], ["fix"], ["reaudit"]],
+        }
+        for name, layers in expected_layers.items():
+            rendered = swarmer_templates.render_template(
+                name,
+                variables={"goal": "Ship v1.5"},
+                cwd=self.workspace,
+            )
+            val = swarmer_chain.validate_chain_spec(rendered, base_dir=self.workspace)
+            self.assertTrue(val["ok"], msg=f"{name}: {val}")
+            self.assertEqual(val["layers"], layers, msg=name)
+
+        # Verify step attributes across key built-ins
+        ri = {s["id"]: s for s in swarmer_templates.render_template("research-implement", {"goal": "G"})["steps"]}
+        self.assertEqual((ri["research"]["mode"], ri["research"]["access"], ri["research"]["worktree"]), ("single", "ro", False))
+        self.assertEqual((ri["implement"]["mode"], ri["implement"]["access"], ri["implement"]["worktree"], ri["implement"]["cross_verify"]), ("swarm", "rw", True, True))
+        self.assertEqual(ri["implement"]["on_dep_failure"], "cancel")
+
+        pbv = {s["id"]: s for s in swarmer_templates.render_template("plan-build-verify", {"goal": "G"})["steps"]}
+        self.assertEqual((pbv["plan"]["mode"], pbv["plan"]["access"]), ("single", "ro"))
+        self.assertEqual((pbv["build"]["mode"], pbv["build"]["access"], pbv["build"]["worktree"]), ("swarm", "rw", True))
+        self.assertTrue(pbv["verify"]["auto_merge_deps"])
+        self.assertTrue(pbv["verify"]["cross_verify"])
+        self.assertEqual(pbv["verify"]["access"], "ro")
+
+        afr = {s["id"]: s for s in swarmer_templates.render_template("audit-fix-reaudit", {"goal": "G"})["steps"]}
+        self.assertEqual((afr["audit"]["mode"], afr["audit"]["access"], afr["audit"]["worktree"]), ("swarm", "ro", False))
+        self.assertEqual((afr["fix"]["mode"], afr["fix"]["access"], afr["fix"]["worktree"]), ("swarm", "rw", True))
+        self.assertEqual((afr["reaudit"]["mode"], afr["reaudit"]["access"], afr["reaudit"]["auto_merge_deps"]), ("single", "ro", True))
+
+        # Custom tracks including whitespace and duplicate slug dedup
+        fi_custom = swarmer_templates.render_template(
+            "fanout-integrate",
+            variables={"goal": "Parallel release", "tracks": " api , ui , docs , API "},
+            cwd=self.workspace,
+        )
+        val_fi = swarmer_chain.validate_chain_spec(fi_custom, base_dir=self.workspace)
+        self.assertTrue(val_fi["ok"], msg=val_fi)
+        self.assertEqual(val_fi["layers"], [["track_api", "track_ui", "track_docs"], ["integrate"]])
+        integrate_step = next(s for s in fi_custom["steps"] if s["id"] == "integrate")
+        self.assertEqual(integrate_step["depends_on"], ["track_api", "track_ui", "track_docs"])
+        self.assertTrue(integrate_step["auto_merge_deps"])
+        self.assertTrue(integrate_step["cross_verify"])
+
+    def test_template_cli_and_chain_run_dry_run(self) -> None:
+        rc_ls, out_ls, err_ls = _run_cli(["template", "list", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_ls, 0, msg=err_ls)
+        ls_obj = json.loads(out_ls)
+        names = [t["name"] for t in ls_obj["templates"]]
+        for builtin in ("research-implement", "plan-build-verify", "fanout-integrate", "audit-fix-reaudit"):
+            self.assertIn(builtin, names)
+        self.assertEqual(ls_obj["warnings"], [])
+
+        rc_sh, out_sh, err_sh = _run_cli(["template", "show", "fanout-integrate", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_sh, 0, msg=err_sh)
+        sh_obj = json.loads(out_sh)
+        self.assertEqual(sh_obj["name"], "fanout-integrate")
+        self.assertEqual(sh_obj["source"], "builtin")
+        self.assertIn("goal", sh_obj["params"])
+
+        out_file = self.root / "rendered" / "pipeline.json"
+        rc_rn, out_rn, err_rn = _run_cli(
+            [
+                "template",
+                "render",
+                "fanout-integrate",
+                "--var",
+                "goal=Add endpoints",
+                "--var",
+                "tracks=api,ui,docs",
+                "--output",
+                str(out_file),
+                "--cwd",
+                str(self.workspace),
+            ]
+        )
+        self.assertEqual(rc_rn, 0, msg=err_rn)
+        stdout_spec = json.loads(out_rn)
+        self.assertTrue(out_file.is_file())
+        file_spec = json.loads(out_file.read_text(encoding="utf-8"))
+        self.assertEqual(stdout_spec, file_spec)
+        self.assertEqual([s["id"] for s in file_spec["steps"]], ["track_api", "track_ui", "track_docs", "integrate"])
+
+        # chain run --template --dry-run creates zero state files / tasks / chains
+        rc_dr, out_dr, err_dr = _run_cli(
+            [
+                "chain",
+                "run",
+                "--template",
+                "fanout-integrate",
+                "--var",
+                "goal=Dry run ship",
+                "--var",
+                "tracks=api,ui,docs",
+                "--max-tokens",
+                "50000",
+                "--budget-action",
+                "warn",
+                "--dry-run",
+                "--cwd",
+                str(self.workspace),
+            ]
+        )
+        self.assertEqual(rc_dr, 0, msg=err_dr)
+        dr = json.loads(out_dr)
+        self.assertTrue(dr["valid"])
+        self.assertEqual(dr["template"], "fanout-integrate")
+        self.assertEqual(dr["layers"], [["track_api", "track_ui", "track_docs"], ["integrate"]])
+        self.assertEqual(dr["budgets"]["max_tokens"], 50000)
+        self.assertEqual(dr["budgets"]["action"], "warn")
+        self.assertFalse((self.state_dir / "chains").exists())
+        self.assertFalse((self.state_dir / "tasks").exists())
+
+    def test_chain_run_mutual_exclusion(self) -> None:
+        spec_path = self.root / "spec.json"
+        spec_path.write_text(
+            json.dumps({"name": "s", "steps": [{"id": "a", "title": "A", "brief": "go"}]}),
+            encoding="utf-8",
+        )
+        # Both positional spec and --template -> exit 2
+        rc_both, _, err_both = _run_cli(
+            ["chain", "run", str(spec_path), "--template", "research-implement", "--dry-run"]
+        )
+        self.assertEqual(rc_both, 2)
+        self.assertIn("conflicting_chain_source", err_both)
+
+        # Neither spec nor --template -> exit 2
+        rc_none, _, err_none = _run_cli(["chain", "run", "--dry-run"])
+        self.assertEqual(rc_none, 2)
+        self.assertIn("missing_chain_source", err_none)
+
+        # --var without --template -> exit 2
+        rc_var, _, err_var = _run_cli(
+            ["chain", "run", str(spec_path), "--var", "goal=hi", "--dry-run"]
+        )
+        self.assertEqual(rc_var, 2)
+        self.assertIn("var_requires_template", err_var)
+
+    def test_custom_template_precedence_foreach_and_malformed_skipped(self) -> None:
+        proj_dir = self.workspace / ".swarmer" / "templates"
+        user_dir = swarmer_common.user_config_path().parent / "templates"
+
+        # Override built-in research-implement in BOTH user and project -> project wins
+        self._write_tpl(
+            user_dir,
+            "research-implement",
+            {
+                "name": "research-implement",
+                "description": "from-user",
+                "params": {"goal": {"required": True}},
+                "steps": [{"id": "u_step", "title": "U {{goal}}", "brief": "user"}],
+            },
+        )
+        self._write_tpl(
+            proj_dir,
+            "research-implement",
+            {
+                "name": "research-implement",
+                "description": "from-project",
+                "params": {"goal": {"required": True}},
+                "steps": [{"id": "p_step", "title": "P {{goal}}", "brief": "project"}],
+            },
+        )
+        # User-only custom template with foreach_param + @foreach:<param> + partial budgets
+        self._write_tpl(
+            user_dir,
+            "custom-services",
+            {
+                "name": "custom-services",
+                "description": "user custom foreach",
+                "params": {
+                    "goal": {"required": True},
+                    "services": {"required": False, "default": "auth,billing"},
+                },
+                "budgets": {"max_tokens": 120000, "action": "warn"},
+                "steps": [
+                    {
+                        "id": "svc_{{item_slug}}",
+                        "foreach_param": "services",
+                        "title": "Service {{item}}",
+                        "mode": "single",
+                        "access": "rw",
+                        "brief": "Update {{item}} for {{goal}}",
+                    },
+                    {
+                        "id": "smoke",
+                        "title": "Smoke test",
+                        "depends_on": ["@foreach:services"],
+                        "mode": "single",
+                        "access": "ro",
+                        "brief": "Verify {{services}}",
+                    },
+                ],
+            },
+        )
+        # Malformed JSON file must NOT crash list, must emit warning, and show/render -> exit 2
+        self._write_tpl(proj_dir, "broken-tpl", "{not valid json")
+
+        rc_ls, out_ls, err_ls = _run_cli(["template", "list", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_ls, 0, msg=err_ls)
+        ls_obj = json.loads(out_ls)
+        by_name = {t["name"]: t for t in ls_obj["templates"]}
+        self.assertEqual(by_name["research-implement"]["source"], "project")
+        self.assertEqual(by_name["research-implement"]["description"], "from-project")
+        self.assertEqual(by_name["custom-services"]["source"], "user")
+        self.assertNotIn("broken-tpl", by_name)
+        self.assertTrue(any("broken-tpl" in w for w in ls_obj["warnings"]))
+
+        # Remove project override -> falls back to user override
+        (proj_dir / "research-implement.json").unlink()
+        sh_user = swarmer_templates.show_template("research-implement", cwd=self.workspace)
+        self.assertEqual(sh_user["source"], "user")
+        self.assertEqual(sh_user["description"], "from-user")
+
+        # Explicit show & render of malformed template -> exit 2
+        rc_bs, _, err_bs = _run_cli(["template", "show", "broken-tpl", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_bs, 2)
+        self.assertIn("invalid_template", err_bs)
+        rc_br, _, err_br = _run_cli(["template", "render", "broken-tpl", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_br, 2)
+        self.assertIn("template_render_error", err_br)
+
+        # Render custom-services with custom foreach param
+        rendered = swarmer_templates.render_template(
+            "custom-services",
+            variables={"goal": "Rotate keys", "services": "edge,core"},
+            cwd=self.workspace,
+        )
+        self.assertEqual([s["id"] for s in rendered["steps"]], ["svc_edge", "svc_core", "smoke"])
+        self.assertEqual(rendered["steps"][2]["depends_on"], ["svc_edge", "svc_core"])
+        self.assertEqual(rendered["budgets"], {"max_tokens": 120000, "action": "warn"})
+        self.assertNotIn("max_runtime", rendered["budgets"])
+
+    def test_template_invalid_names_vars_tracks_and_literal_braces(self) -> None:
+        bad_names = ["../x", "a/b", "a\\b", "BadName", "bad name", "a\x00b", "", "-leading"]
+        for bad in bad_names:
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                swarmer_templates.validate_template_name(bad)
+            tail = ["--cwd", str(self.workspace), "--", bad] if bad.startswith("-") else [bad, "--cwd", str(self.workspace)]
+            rc_s, _, _ = _run_cli(["template", "show", *tail])
+            self.assertEqual(rc_s, 2, msg=repr(bad))
+            rc_r, _, _ = _run_cli(["template", "render", *tail])
+            self.assertEqual(rc_r, 2, msg=repr(bad))
+
+        # Invalid/empty track lists
+        for bad_tracks in ("", "   ", "api,,ui", "../evil", "a/b", "api$1"):
+            rc_t, _, err_t = _run_cli(
+                [
+                    "template",
+                    "render",
+                    "fanout-integrate",
+                    "--var",
+                    "goal=Track test",
+                    "--var",
+                    f"tracks={bad_tracks}",
+                    "--cwd",
+                    str(self.workspace),
+                ]
+            )
+            self.assertEqual(rc_t, 2, msg=f"tracks={bad_tracks!r}: {err_t}")
+
+        # Missing required variable
+        rc_miss, _, err_miss = _run_cli(
+            ["template", "render", "research-implement", "--cwd", str(self.workspace)]
+        )
+        self.assertEqual(rc_miss, 2)
+        self.assertIn("goal", err_miss)
+
+        # Bad KEY=VALUE syntax
+        for bad_var in ("no_equals", "123=abc", "=value", "bad key=val"):
+            rc_v, _, _ = _run_cli(
+                [
+                    "template",
+                    "render",
+                    "research-implement",
+                    "--var",
+                    bad_var,
+                    "--cwd",
+                    str(self.workspace),
+                ]
+            )
+            self.assertEqual(rc_v, 2, msg=repr(bad_var))
+
+        # Literal {braces} and single-pass substitution pass through untouched
+        proj_dir = self.workspace / ".swarmer" / "templates"
+        self._write_tpl(
+            proj_dir,
+            "brace-safe",
+            {
+                "name": "brace-safe",
+                "description": "brace safety test",
+                "params": {
+                    "goal": {"required": True},
+                    "scope": {"required": False, "default": "core"},
+                },
+                "steps": [
+                    {
+                        "id": "s1",
+                        "title": "Check {0} and {foo}",
+                        "brief": 'Goal={{goal}} scope={{scope}} literal={"a": 1} unknown={{nope}}',
+                    }
+                ],
+            },
+        )
+        goal_val = "Handle {dict} and {0} and {{scope}}"
+        rc_br, out_br, err_br = _run_cli(
+            [
+                "template",
+                "render",
+                "brace-safe",
+                "--var",
+                f"goal={goal_val}",
+                "--cwd",
+                str(self.workspace),
+            ]
+        )
+        self.assertEqual(rc_br, 0, msg=err_br)
+        step = json.loads(out_br)["steps"][0]
+        self.assertEqual(step["title"], "Check {0} and {foo}")
+        # Single-pass: {{scope}} inside goal_val must NOT be re-expanded to "core"
+        self.assertEqual(
+            step["brief"],
+            'Goal=Handle {dict} and {0} and {{scope}} scope=core literal={"a": 1} unknown={{nope}}',
+        )
+
+    def test_budget_config_precedence_validation_and_cli(self) -> None:
+        # 1. Defaults via config show
+        rc_s0, out_s0, err_s0 = _run_cli(["config", "show", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_s0, 0, msg=err_s0)
+        s0 = json.loads(out_s0)
+        self.assertEqual(s0["effective"]["default_max_runtime"], 0)
+        self.assertEqual(s0["effective"]["default_max_tokens"], 0)
+        self.assertEqual(s0["effective"]["default_max_compactions"], 0)
+        self.assertEqual(s0["effective"]["default_budget_action"], "pause")
+        self.assertEqual(s0["sources"]["default_max_tokens"], "default")
+
+        # 2. config set for all 4 keys
+        for k, v in (
+            ("default_max_runtime", "300"),
+            ("default_max_tokens", "100000"),
+            ("default_max_compactions", "4"),
+            ("default_budget_action", "warn"),
+        ):
+            rc_set, _, err_set = _run_cli(["config", "set", k, v, "--cwd", str(self.workspace)])
+            self.assertEqual(rc_set, 0, msg=f"{k}={v}: {err_set}")
+
+        _, out_s1, _ = _run_cli(["config", "show", "--cwd", str(self.workspace)])
+        s1 = json.loads(out_s1)
+        self.assertEqual(s1["effective"]["default_max_runtime"], 300)
+        self.assertEqual(s1["effective"]["default_max_tokens"], 100000)
+        self.assertEqual(s1["effective"]["default_max_compactions"], 4)
+        self.assertEqual(s1["effective"]["default_budget_action"], "warn")
+        for k in ("default_max_runtime", "default_max_tokens", "default_max_compactions", "default_budget_action"):
+            self.assertEqual(s1["sources"][k], "user")
+
+        # 3. .swarmer.json top-level default_max_* overrides user config, and "budgets" overrides top-level
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps(
+                {
+                    "default_max_runtime": 120,
+                    "default_max_tokens": 50000,
+                    "default_max_compactions": 3,
+                    "default_budget_action": "pause",
+                    "budgets": {"max_tokens": 25000, "action": "cancel"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        _, out_s2, _ = _run_cli(["config", "show", "--cwd", str(self.workspace)])
+        s2 = json.loads(out_s2)
+        self.assertEqual(s2["effective"]["default_max_runtime"], 120)
+        self.assertEqual(s2["effective"]["default_max_tokens"], 25000)
+        self.assertEqual(s2["effective"]["default_max_compactions"], 3)
+        self.assertEqual(s2["effective"]["default_budget_action"], "cancel")
+        self.assertEqual(s2["sources"]["default_max_tokens"], "project")
+
+        # 4. CLI 0 explicitly disables configured project/user default!
+        resolved_zero = swarmer_common.resolve_budget_policy(
+            swarmer_common.load_project_config(self.workspace)[0],
+            cli_max_tokens=0,
+            cli_max_runtime=0,
+            cli_budget_action="warn",
+        )
+        self.assertEqual(
+            resolved_zero,
+            {"max_runtime": 0, "max_tokens": 0, "max_compactions": 3, "action": "warn"},
+        )
+        rc_dr, out_dr, err_dr = _run_cli(
+            [
+                "chain",
+                "run",
+                "--template",
+                "research-implement",
+                "--var",
+                "goal=Disable default",
+                "--max-tokens",
+                "0",
+                "--dry-run",
+                "--cwd",
+                str(self.workspace),
+            ]
+        )
+        self.assertEqual(rc_dr, 0, msg=err_dr)
+        self.assertEqual(json.loads(out_dr)["budgets"]["max_tokens"], 0)
+        self.assertEqual(json.loads(out_dr)["budgets"]["max_runtime"], 120)
+
+        # Spawn persists CLI override 0 disabling default limit
+        with mock.patch.object(
+            swarmer, "conversation_rpc", return_value={"conversation": {"id": "c-bud-zero"}}
+        ):
+            rc_sp, out_sp, err_sp = _run_cli(
+                [
+                    "spawn",
+                    "--title",
+                    "Zero override",
+                    "--mode",
+                    "single",
+                    "--max-tokens",
+                    "0",
+                    "--cwd",
+                    str(self.workspace),
+                    "--brief",
+                    "Run",
+                ]
+            )
+        self.assertEqual(rc_sp, 0, msg=err_sp)
+        sp_meta = swarmer.read_json(self.state_dir / "tasks" / json.loads(out_sp)["task_id"] / "meta.json")
+        self.assertEqual(sp_meta["budgets"]["max_tokens"], 0)
+        self.assertEqual(sp_meta["budgets"]["max_runtime"], 120)
+
+        # 5. Negative, bool, float, invalid action rejections (helpers + CLI exit 2)
+        for bad_int in (-1, True, False, 1.5, "abc", None):
+            with self.assertRaises(ValueError, msg=repr(bad_int)):
+                swarmer_common.normalize_budget_int(bad_int)
+        with self.assertRaises(ValueError):
+            swarmer_common.normalize_budget_action("kill")
+        with self.assertRaises(ValueError):
+            swarmer_common.normalize_budgets_override({"max_tokens": True})
+        with self.assertRaises(ValueError):
+            swarmer_common.normalize_budgets_override({"unknown_key": 1})
+
+        for bad_args in (
+            ["config", "set", "default_max_tokens", "-5"],
+            ["config", "set", "default_max_runtime", "1.5"],
+            ["config", "set", "default_max_compactions", "true"],
+            ["config", "set", "default_budget_action", "destroy"],
+            ["spawn", "--title", "Bad", "--max-tokens", "-10", "--cwd", str(self.workspace), "--brief", "x"],
+            ["spawn", "--title", "Bad", "--budget-action", "invalid", "--cwd", str(self.workspace), "--brief", "x"],
+            ["chain", "run", "--template", "research-implement", "--var", "goal=G", "--max-runtime", "-1", "--dry-run"],
+        ):
+            rc_bad, _, _ = _run_cli(bad_args)
+            self.assertEqual(rc_bad, 2, msg=str(bad_args))
+
+        # 6. config reset restores defaults
+        rc_rs, _, err_rs = _run_cli(["config", "reset", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_rs, 0, msg=err_rs)
+        (self.workspace / ".swarmer.json").unlink()
+        _, out_s3, _ = _run_cli(["config", "show", "--cwd", str(self.workspace)])
+        s3 = json.loads(out_s3)
+        self.assertEqual(s3["effective"]["default_max_runtime"], 0)
+        self.assertEqual(s3["effective"]["default_max_tokens"], 0)
+        self.assertEqual(s3["effective"]["default_max_compactions"], 0)
+        self.assertEqual(s3["effective"]["default_budget_action"], "pause")
+        self.assertEqual(s3["sources"]["default_max_tokens"], "default")
+
+    def test_task_budget_warn_pause_cancel_and_cache_read_excluded(self) -> None:
+        def running_rpc(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_RUNNING"}}
+            if method == "ListConversations":
+                return {"conversations": []}
+            return {}
+
+        # 1. cache_read_tokens excluded: input=400 + output=100 = 500 < 1000 even with cache_read=50000
+        t_tok = self._create_task(
+            "t-bud-tok",
+            "c-bud-tok",
+            title="Token check",
+            extra_meta={
+                "budgets": {"max_runtime": 0, "max_tokens": 1000, "max_compactions": 0, "action": "pause"},
+                "budget_warnings": [],
+            },
+        )
+        _write_transcript(
+            self.app_data,
+            "c-bud-tok",
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-helium-xhigh",
+                    "input_tokens": 400,
+                    "output_tokens": 100,
+                    "cache_read_tokens": 50000,
+                }
+            ],
+        )
+        tok_eval_ok = swarmer_common.evaluate_budget(
+            {"max_runtime": 0, "max_tokens": 1000, "max_compactions": 0, "action": "pause"},
+            elapsed_s=10.0,
+            total_tokens=500,
+            compactions=0,
+            cache_read_tokens=50000,
+        )
+        self.assertFalse(tok_eval_ok["exceeded"])
+
+        # During wait, task finishes cleanly because active tokens (500) < 1000 despite 50k cache_read!
+        def finish_on_sleep(_sec: float) -> None:
+            swarmer.atomic_write_json(t_tok / "DONE.json", {"schema_version": 1, "status": "ok"})
+            swarmer.atomic_write_text(t_tok / "report.md", "CACHE_EXCLUDED_OK\n")
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=running_rpc), mock.patch(
+            "time.sleep", side_effect=finish_on_sleep
+        ):
+            rc_ok, out_ok, err_ok = _run_cli(["wait", "t-bud-tok", "--poll", "1"])
+        self.assertEqual(rc_ok, 0, msg=err_ok)
+        self.assertIn("CACHE_EXCLUDED_OK", out_ok)
+
+        # 2. warn action on active tokens (exact boundary >= limit: 800 + 200 == 1000): deduplicates & continues
+        t_warn = self._create_task(
+            "t-bud-warn",
+            "c-bud-warn",
+            title="Warn task",
+            extra_meta={
+                "budgets": {"max_runtime": 0, "max_tokens": 1000, "max_compactions": 0, "action": "warn"},
+                "budget_warnings": [],
+            },
+        )
+        _write_transcript(
+            self.app_data,
+            "c-bud-warn",
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-helium-xhigh",
+                    "input_tokens": 800,
+                    "output_tokens": 200,
+                    "cache_read_tokens": 9000,
+                }
+            ],
+        )
+        warn_ticks = {"n": 0}
+
+        def warn_sleep(_sec: float) -> None:
+            warn_ticks["n"] += 1
+            if warn_ticks["n"] >= 3:
+                swarmer.atomic_write_json(t_warn / "DONE.json", {"schema_version": 1, "status": "ok"})
+                swarmer.atomic_write_text(t_warn / "report.md", "WARN_CONTINUED_OK\n")
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=running_rpc), mock.patch(
+            "time.sleep", side_effect=warn_sleep
+        ):
+            rc_w, out_w, err_w = _run_cli(["wait", "t-bud-warn", "--poll", "1"])
+        self.assertEqual(rc_w, 0, msg=err_w)
+        self.assertIn("WARN_CONTINUED_OK", out_w)
+        self.assertEqual(err_w.count("[Swarmer Budget Warning] t-bud-warn:"), 1)
+        warn_meta = swarmer.read_json(t_warn / "meta.json")
+        self.assertEqual(len(warn_meta["budget_warnings"]), 1)
+        self.assertEqual(warn_meta["budget_warnings"][0]["metric"], "max_tokens")
+        self.assertEqual(warn_meta["budget_warnings"][0]["observed"], 1000)
+
+        # 3. pause action on runtime: exit 4, NO STOPPED.json, NO UpdateConversation(archived=True), clickable link
+        t_pause = self._create_task(
+            "t-bud-pause",
+            "c-bud-pause",
+            title="Pause runtime task",
+            extra_meta={
+                "created_ts": time.time() - 120.0,
+                "budgets": {"max_runtime": 60, "max_tokens": 0, "max_compactions": 0, "action": "pause"},
+                "budget_warnings": [],
+            },
+        )
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=running_rpc) as rpc_mock:
+            rc_p, out_p, err_p = _run_cli(["wait", "t-bud-pause", "--poll", "1"])
+        self.assertEqual(rc_p, 4, msg=err_p)
+        self.assertIn("budget_limit", out_p)
+        self.assertIn("max_runtime", out_p)
+        self.assertIn("conversation://c-bud-pause", out_p)
+        self.assertFalse((t_pause / "STOPPED.json").exists())
+        rpc_methods = [call.args[0] for call in rpc_mock.call_args_list]
+        self.assertNotIn("UpdateConversation", rpc_methods)
+        self.assertNotIn("DeleteConversation", rpc_methods)
+
+        # 4. cancel action on compactions: exit 4, STOPPED.json error_class=budget_limit, transcript preserved
+        t_cancel = self._create_task(
+            "t-bud-cancel",
+            "c-bud-cancel",
+            title="Cancel compactions task",
+            extra_meta={
+                "budgets": {"max_runtime": 0, "max_tokens": 0, "max_compactions": 2, "action": "cancel"},
+                "budget_warnings": [],
+            },
+        )
+        tr_cancel = _write_transcript(
+            self.app_data,
+            "c-bud-cancel",
+            [
+                {"type": "CHECKPOINT", "content": "c1"},
+                {"type": "CHECKPOINT", "content": "c2"},
+            ],
+        )
+        cancel_rpc_calls: list[tuple[str, dict]] = []
+
+        def cancel_rpc(method: str, body: dict) -> dict:
+            cancel_rpc_calls.append((method, body))
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_RUNNING"}}
+            if method == "ListConversations":
+                return {"conversations": []}
+            if method == "UpdateConversation":
+                return {"ok": True}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=cancel_rpc):
+            rc_c, out_c, err_c = _run_cli(["wait", "t-bud-cancel", "--poll", "1"])
+        self.assertEqual(rc_c, 4, msg=err_c)
+        self.assertIn("budget_limit", out_c)
+        self.assertIn("max_compactions", out_c)
+        stopped = swarmer.read_json(t_cancel / "STOPPED.json")
+        self.assertEqual(stopped["error_class"], "budget_limit")
+        self.assertIn("max_compactions", stopped["reason"])
+        self.assertEqual(stopped["budget_status"]["observed"]["compactions"], 2)
+        self.assertTrue(tr_cancel.exists())
+        self.assertIn("UpdateConversation", [m for m, _ in cancel_rpc_calls])
+        self.assertNotIn("DeleteConversation", [m for m, _ in cancel_rpc_calls])
+
+        # 5. Runtime check skipped while task is queued (even if created_ts is old)
+        queued_eval = swarmer_common.evaluate_budget(
+            {"max_runtime": 1, "max_tokens": 0, "max_compactions": 0, "action": "cancel"},
+            elapsed_s=None,
+            total_tokens=0,
+            compactions=0,
+        )
+        self.assertFalse(queued_eval["exceeded"])
+        self._create_task(
+            "t-bud-q",
+            "",
+            title="Queued old task",
+            extra_meta={
+                "queued": True,
+                "launched": False,
+                "state": "queued",
+                "created_ts": time.time() - 500.0,
+                "budgets": {"max_runtime": 10, "max_tokens": 0, "max_compactions": 0, "action": "cancel"},
+                "depends_on": ["t-bud-pause"],
+            },
+        )
+        q_meta = swarmer.read_json(self.state_dir / "tasks" / "t-bud-q" / "meta.json")
+        self.assertIsNone(swarmer._compute_task_elapsed_s(q_meta))
+
+    def test_token_cache_reuses_unchanged_and_skips_when_unlimited(self) -> None:
+        tr_path = _write_transcript(
+            self.app_data,
+            "c-cache-1",
+            [{"type": "PLANNER_RESPONSE", "input_tokens": 200, "output_tokens": 50, "cache_read_tokens": 4000}],
+        )
+        cache: dict = {}
+        orig_sum = swarmer_common.summarize_transcript
+        with mock.patch.object(swarmer_common, "summarize_transcript", wraps=orig_sum) as spy:
+            r1 = swarmer_common.collect_total_tokens_cached("c-cache-1", [], cache=cache)
+            r2 = swarmer_common.collect_total_tokens_cached("c-cache-1", [], cache=cache)
+            self.assertEqual(r1["total_tokens"], 250)
+            self.assertEqual(r1["cache_read_tokens"], 4000)
+            self.assertEqual(r2["total_tokens"], 250)
+            self.assertEqual(spy.call_count, 1)
+
+            # Mutate transcript (new size + mtime) -> cache invalidates and re-parses
+            tr_path.write_text(
+                tr_path.read_text(encoding="utf-8")
+                + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 300, "output_tokens": 100})
+                + "\n",
+                encoding="utf-8",
+            )
+            r3 = swarmer_common.collect_total_tokens_cached("c-cache-1", [], cache=cache)
+            self.assertEqual(r3["total_tokens"], 650)
+            self.assertEqual(spy.call_count, 2)
+
+        # Wait polling with unchanged transcript only parses once across 3 ticks
+        t_poll = self._create_task(
+            "t-cache-wait",
+            "c-cache-1",
+            extra_meta={
+                "budgets": {"max_runtime": 0, "max_tokens": 99999, "max_compactions": 0, "action": "warn"},
+            },
+        )
+        ticks = {"n": 0}
+
+        def finish_after_3(_sec: float) -> None:
+            ticks["n"] += 1
+            if ticks["n"] >= 3:
+                swarmer.atomic_write_json(t_poll / "DONE.json", {"schema_version": 1, "status": "ok"})
+                swarmer.atomic_write_text(t_poll / "report.md", "CACHE_WAIT_OK\n")
+
+        def running_rpc(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_RUNNING"}}
+            return {"conversations": []}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=running_rpc), mock.patch.object(
+            swarmer_common, "summarize_transcript", wraps=orig_sum
+        ) as spy_wait, mock.patch("time.sleep", side_effect=finish_after_3):
+            rc_cw, _, err_cw = _run_cli(["wait", "t-cache-wait", "--poll", "1"])
+        self.assertEqual(rc_cw, 0, msg=err_cw)
+        self.assertGreaterEqual(ticks["n"], 3)
+        self.assertEqual(spy_wait.call_count, 1)
+
+        # Zero token collection when max_tokens=0 and max_compactions=0 (even with max_runtime > 0)
+        t_unlim2 = self._create_task(
+            "t-no-tok-run",
+            "c-no-tok-run",
+            extra_meta={
+                "budgets": {"max_runtime": 3600, "max_tokens": 0, "max_compactions": 0, "action": "pause"},
+            },
+        )
+
+        def finish_unlim(_sec: float) -> None:
+            swarmer.atomic_write_json(t_unlim2 / "DONE.json", {"schema_version": 1, "status": "ok"})
+            swarmer.atomic_write_text(t_unlim2 / "report.md", "NO_TOK_RUN_OK\n")
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=running_rpc), mock.patch.object(
+            swarmer, "collect_total_tokens_cached"
+        ) as tok_mock, mock.patch("time.sleep", side_effect=finish_unlim):
+            rc_u, _, err_u = _run_cli(["wait", "t-no-tok-run", "--poll", "1"])
+        self.assertEqual(rc_u, 0, msg=err_u)
+        tok_mock.assert_not_called()
+
+    def test_chain_budget_step_queued_task_blocks_and_warns(self) -> None:
+        def _fake_spawn_factory(launched: list[str], cid_prefix: str):
+            def _spawn(**kw):
+                tid = kw["existing_task_id"]
+                launched.append(tid)
+                tdir = self.state_dir / "tasks" / tid
+                tdir.mkdir(parents=True, exist_ok=True)
+                meta = {
+                    "task_id": tid,
+                    "title": kw.get("title", tid),
+                    "conversation_id": f"{cid_prefix}-{len(launched)}",
+                    "execution_target": "local",
+                    "project_id": "proj-v15",
+                    "project_key": swarmer_common.project_key("proj-v15", str(self.workspace.resolve())),
+                    "cwd": str(self.workspace.resolve()),
+                    "mode": kw.get("mode", "single"),
+                    "access": kw.get("access", "rw"),
+                    "model": "gemini-helium-xhigh",
+                    "created_ts": time.time(),
+                    "created_at": swarmer_common.now_iso(),
+                    "queued": False,
+                    "launched": True,
+                    "state": "active",
+                }
+                if kw.get("extra_meta"):
+                    meta.update(kw["extra_meta"])
+                swarmer.atomic_write_json(tdir / "meta.json", meta)
+                return 0
+
+            return _spawn
+
+        # 1. Chain pause blocks downstream launch with zero RPC and STOPPED.json error_class=budget_limit
+        launched_pause: list[str] = []
+        res_p, rc_rp = swarmer_chain.execute_chain_run(
+            {
+                "name": "chain-block",
+                "budgets": {"max_tokens": 500, "action": "pause"},
+                "steps": [
+                    {"id": "s1", "title": "S1", "mode": "single", "brief": "first"},
+                    {"id": "s2", "title": "S2", "mode": "single", "depends_on": ["s1"], "brief": "second"},
+                ],
+            },
+            cwd=str(self.workspace),
+            project_id="proj-v15",
+            start_watcher=False,
+            spawn_fn=_fake_spawn_factory(launched_pause, "c-cp"),
+        )
+        self.assertEqual(rc_rp, 0)
+        s1_tid = res_p["tasks"]["s1"]
+        s2_tid = res_p["tasks"]["s2"]
+        swarmer.atomic_write_json(
+            self.state_dir / "tasks" / s1_tid / "DONE.json",
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "tokens": {"total_input_tokens": 400, "total_output_tokens": 200, "total_cache_read_tokens": 10000, "total_compactions": 0},
+            },
+        )
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            step_res = swarmer_chain.step_queued_task(
+                s2_tid,
+                spawn_fn=lambda **_kw: (_ for _ in ()).throw(AssertionError("spawn_fn must not be called")),
+            )
+            rpc_mock.assert_not_called()
+        self.assertEqual(step_res["status"], "stopped")
+        self.assertEqual(step_res["error_class"], "budget_limit")
+        self.assertEqual(step_res["reason"], "chain_budget_exceeded:max_tokens")
+        s2_stopped = swarmer.read_json(self.state_dir / "tasks" / s2_tid / "STOPPED.json")
+        self.assertEqual(s2_stopped["error_class"], "budget_limit")
+        self.assertEqual(s2_stopped["reason"], "chain_budget_exceeded:max_tokens")
+        chain_rec = swarmer_chain.load_chain_record(res_p["chain_id"])
+        self.assertEqual(len(chain_rec["budget_warnings"]), 1)
+        self.assertEqual(chain_rec["budget_warnings"][0]["metric"], "max_tokens")
+
+        # 2. Chain warn records warning on chain + task meta and proceeds to launch downstream
+        launched_warn: list[str] = []
+        res_w, rc_rw = swarmer_chain.execute_chain_run(
+            {
+                "name": "chain-warn-launch",
+                "budgets": {"max_tokens": 500, "action": "warn"},
+                "steps": [
+                    {"id": "s1", "title": "S1", "mode": "single", "brief": "first"},
+                    {"id": "s2", "title": "S2", "mode": "single", "depends_on": ["s1"], "brief": "second"},
+                ],
+            },
+            cwd=str(self.workspace),
+            project_id="proj-v15",
+            start_watcher=False,
+            spawn_fn=_fake_spawn_factory(launched_warn, "c-cw"),
+        )
+        self.assertEqual(rc_rw, 0)
+        ws1_tid = res_w["tasks"]["s1"]
+        ws2_tid = res_w["tasks"]["s2"]
+        swarmer.atomic_write_json(
+            self.state_dir / "tasks" / ws1_tid / "DONE.json",
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "tokens": {"total_input_tokens": 600, "total_output_tokens": 100, "total_cache_read_tokens": 0, "total_compactions": 0},
+            },
+        )
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            w_step_res = swarmer_chain.step_queued_task(
+                ws2_tid,
+                spawn_fn=_fake_spawn_factory(launched_warn, "c-cw2"),
+            )
+        self.assertEqual(w_step_res["state"], "launched")
+        self.assertIn(ws2_tid, launched_warn)
+        self.assertFalse((self.state_dir / "tasks" / ws2_tid / "STOPPED.json").exists())
+        ws2_meta = swarmer.read_json(self.state_dir / "tasks" / ws2_tid / "meta.json")
+        self.assertEqual(len(ws2_meta["budget_warnings"]), 1)
+        wchain_rec = swarmer_chain.load_chain_record(res_w["chain_id"])
+        self.assertEqual(len(wchain_rec["budget_warnings"]), 1)
+
+    def test_chain_wait_budget_warn_pause_cancel_order(self) -> None:
+        def _make_chain(name: str, action: str, max_tokens: int) -> tuple[str, str, str]:
+            def _sp(**kw):
+                tid = kw["existing_task_id"]
+                tdir = self.state_dir / "tasks" / tid
+                tdir.mkdir(parents=True, exist_ok=True)
+                meta = {
+                    "task_id": tid,
+                    "title": kw.get("title", tid),
+                    "conversation_id": f"c-{tid}",
+                    "execution_target": "local",
+                    "project_id": "proj-v15",
+                    "project_key": swarmer_common.project_key("proj-v15", str(self.workspace.resolve())),
+                    "cwd": str(self.workspace.resolve()),
+                    "mode": "single",
+                    "access": "rw",
+                    "model": "gemini-helium-xhigh",
+                    "created_ts": time.time(),
+                    "created_at": swarmer_common.now_iso(),
+                    "queued": False,
+                    "launched": True,
+                    "state": "active",
+                }
+                if kw.get("extra_meta"):
+                    meta.update(kw["extra_meta"])
+                swarmer.atomic_write_json(tdir / "meta.json", meta)
+                return 0
+
+            res, rc = swarmer_chain.execute_chain_run(
+                {
+                    "name": name,
+                    "budgets": {"max_tokens": max_tokens, "action": action},
+                    "steps": [
+                        {"id": "s1", "title": "S1", "mode": "single", "brief": "first"},
+                        {"id": "s2", "title": "S2", "mode": "single", "depends_on": ["s1"], "brief": "second"},
+                    ],
+                },
+                cwd=str(self.workspace),
+                project_id="proj-v15",
+                start_watcher=False,
+                spawn_fn=_sp,
+            )
+            self.assertEqual(rc, 0)
+            return res["chain_id"], res["tasks"]["s1"], res["tasks"]["s2"]
+
+        def running_rpc(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_RUNNING"}}
+            return {"conversations": []}
+
+        # 1. chain wait warn: logs warning once and completes exit 0
+        wc_id, ws1, ws2 = _make_chain("cw-warn", "warn", 100)
+        _write_transcript(
+            self.app_data,
+            f"c-{ws1}",
+            [{"type": "PLANNER_RESPONSE", "input_tokens": 120, "output_tokens": 30}],
+        )
+        # Mark s2 launched so wait completes cleanly without spawning watcher
+        m2 = swarmer.read_json(self.state_dir / "tasks" / ws2 / "meta.json")
+        m2.update({"queued": False, "launched": True, "conversation_id": f"c-{ws2}", "state": "active"})
+        swarmer.atomic_write_json(self.state_dir / "tasks" / ws2 / "meta.json", m2)
+
+        w_ticks = {"n": 0}
+
+        def w_sleep(_sec: float) -> None:
+            w_ticks["n"] += 1
+            if w_ticks["n"] == 2:
+                for tid in (ws1, ws2):
+                    swarmer.atomic_write_json(
+                        self.state_dir / "tasks" / tid / "DONE.json",
+                        {"schema_version": 1, "status": "ok", "summary": "OK"},
+                    )
+                    swarmer.atomic_write_text(self.state_dir / "tasks" / tid / "report.md", "OK\n")
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=running_rpc), mock.patch(
+            "time.sleep", side_effect=w_sleep
+        ):
+            rc_w, out_w, err_w = _run_cli(["chain", "wait", wc_id, "--poll", "1"])
+        self.assertEqual(rc_w, 0, msg=err_w)
+        self.assertEqual(err_w.count(f"[Swarmer Chain Budget Warning] {wc_id}:"), 1)
+        self.assertIn("Budget Warnings", out_w)
+
+        # 2. chain wait pause: exit 4 WITHOUT killing/archiving running task or writing STOPPED.json
+        pc_id, ps1, ps2 = _make_chain("cw-pause", "pause", 100)
+        _write_transcript(
+            self.app_data,
+            f"c-{ps1}",
+            [{"type": "PLANNER_RESPONSE", "input_tokens": 150, "output_tokens": 50}],
+        )
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=running_rpc) as rpc_mock:
+            rc_p, out_p, err_p = _run_cli(["chain", "wait", pc_id, "--poll", "1"])
+        self.assertEqual(rc_p, 4, msg=err_p)
+        self.assertIn("budget_limit", out_p)
+        self.assertIn("chain_budget_exceeded:max_tokens", out_p)
+        self.assertFalse((self.state_dir / "tasks" / ps1 / "STOPPED.json").exists())
+        self.assertFalse((self.state_dir / "tasks" / ps2 / "STOPPED.json").exists())
+        self.assertNotIn("UpdateConversation", [c.args[0] for c in rpc_mock.call_args_list])
+
+        # 3. chain wait cancel: cancels QUEUED steps FIRST, then RUNNING steps, error_class=budget_limit
+        cc_id, cs1, cs2 = _make_chain("cw-cancel", "cancel", 100)
+        _write_transcript(
+            self.app_data,
+            f"c-{cs1}",
+            [{"type": "PLANNER_RESPONSE", "input_tokens": 150, "output_tokens": 50}],
+        )
+        cancel_order: list[tuple[str, str]] = []
+        orig_cancel = swarmer._cancel_task_impl
+
+        def spy_cancel(tid: str, **kw):
+            cancel_order.append((tid, kw.get("error_class", "")))
+            return orig_cancel(tid, **kw)
+
+        def cancel_rpc(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_RUNNING"}}
+            if method == "ListConversations":
+                return {"conversations": []}
+            if method == "UpdateConversation":
+                return {"ok": True}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=cancel_rpc), mock.patch.object(
+            swarmer, "_cancel_task_impl", side_effect=spy_cancel
+        ):
+            rc_c, out_c, err_c = _run_cli(["chain", "wait", cc_id, "--poll", "1"])
+        self.assertEqual(rc_c, 4, msg=err_c)
+        self.assertIn("budget_limit", out_c)
+        self.assertEqual(cancel_order, [(cs2, "budget_limit"), (cs1, "budget_limit")])
+        self.assertEqual(swarmer.read_json(self.state_dir / "tasks" / cs2 / "STOPPED.json")["error_class"], "budget_limit")
+        self.assertEqual(swarmer.read_json(self.state_dir / "tasks" / cs1 / "STOPPED.json")["error_class"], "budget_limit")
+
+        # 4. Tighter per-step pause while downstream is queued: exits 4 immediately without sleeping/hanging
+        def _sp_step_pause(**kw):
+            tid = kw["existing_task_id"]
+            tdir = self.state_dir / "tasks" / tid
+            tdir.mkdir(parents=True, exist_ok=True)
+            meta = {
+                "task_id": tid,
+                "title": kw.get("title", tid),
+                "conversation_id": f"c-{tid}",
+                "execution_target": "local",
+                "project_id": "proj-v15",
+                "project_key": swarmer_common.project_key("proj-v15", str(self.workspace.resolve())),
+                "cwd": str(self.workspace.resolve()),
+                "mode": kw.get("mode", "single"),
+                "access": kw.get("access", "rw"),
+                "model": "gemini-helium-xhigh",
+                "created_ts": time.time(),
+                "created_at": swarmer_common.now_iso(),
+                "queued": False,
+                "launched": True,
+                "state": "active",
+            }
+            if kw.get("extra_meta"):
+                meta.update(kw["extra_meta"])
+            swarmer.atomic_write_json(tdir / "meta.json", meta)
+            return 0
+
+        res_sp, rc_sp = swarmer_chain.execute_chain_run(
+            {
+                "name": "cw-step-pause",
+                "budgets": {"max_tokens": 5000, "action": "pause"},
+                "steps": [
+                    {"id": "s1", "title": "S1", "mode": "single", "brief": "first", "budgets": {"max_tokens": 100, "action": "pause"}},
+                    {"id": "s2", "title": "S2", "mode": "single", "depends_on": ["s1"], "brief": "second"},
+                ],
+            },
+            cwd=str(self.workspace),
+            project_id="proj-v15",
+            start_watcher=False,
+            spawn_fn=_sp_step_pause,
+        )
+        self.assertEqual(rc_sp, 0)
+        sp_c_id = res_sp["chain_id"]
+        sp_s1, sp_s2 = res_sp["tasks"]["s1"], res_sp["tasks"]["s2"]
+        _write_transcript(
+            self.app_data,
+            f"c-{sp_s1}",
+            [{"type": "PLANNER_RESPONSE", "input_tokens": 150, "output_tokens": 50}],
+        )
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=running_rpc) as sp_rpc, mock.patch(
+            "time.sleep", side_effect=AssertionError("chain wait must exit immediately on per-step pause")
+        ):
+            rc_stp, out_stp, err_stp = _run_cli(["chain", "wait", sp_c_id, "--poll", "1"])
+        self.assertEqual(rc_stp, 4, msg=err_stp)
+        self.assertIn("budget_limit", out_stp)
+        self.assertIn("max_tokens", out_stp)
+        self.assertFalse((self.state_dir / "tasks" / sp_s1 / "STOPPED.json").exists())
+        self.assertFalse((self.state_dir / "tasks" / sp_s2 / "STOPPED.json").exists())
+        self.assertNotIn("UpdateConversation", [c.args[0] for c in sp_rpc.call_args_list])
+
+    def test_observability_status_inspect_report_stats_and_bootstrap(self) -> None:
+        budgets = {"max_runtime": 600, "max_tokens": 1000, "max_compactions": 2, "action": "warn"}
+        warning = {
+            "metric": "max_tokens",
+            "action": "warn",
+            "limit": 1000,
+            "observed": 1200,
+            "at": swarmer_common.now_iso(),
+            "scope": "task",
+            "message": "max_tokens exceeded (1200 >= 1000)",
+        }
+        t_ok = self._create_task(
+            "t-obs-ok",
+            "c-obs-ok",
+            title="Obs warned task",
+            extra_meta={"budgets": budgets, "budget_warnings": [warning]},
+        )
+        t_stop = self._create_task(
+            "t-obs-stop",
+            "c-obs-stop",
+            title="Obs budget stopped",
+            extra_meta={
+                "budgets": {"max_runtime": 60, "max_tokens": 0, "max_compactions": 0, "action": "cancel"},
+                "budget_warnings": [],
+            },
+        )
+        swarmer.atomic_write_json(
+            t_stop / "STOPPED.json",
+            {
+                "task_id": "t-obs-stop",
+                "status": "stopped",
+                "error_class": "budget_limit",
+                "reason": "budget_exceeded:max_runtime",
+                "budget_warnings": [warning],
+            },
+        )
+
+        # Complete t-obs-ok and confirm DONE.json + report.md surface budgets & Budget Warnings
+        def idle_rpc(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_IDLE"}}
+            return {"conversations": []}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=idle_rpc):
+            rc_comp, _, err_comp = _run_cli(
+                ["complete", "t-obs-ok", "--status", "ok", "--summary", "Completed with warning."]
+            )
+        self.assertEqual(rc_comp, 0, msg=err_comp)
+        done_ok = swarmer.read_json(t_ok / "DONE.json")
+        self.assertEqual(done_ok["budgets"], budgets)
+        self.assertEqual(done_ok["budget_warnings"], [warning])
+        report_md = (t_ok / "report.md").read_text(encoding="utf-8")
+        self.assertIn("### Budget Warnings", report_md)
+        self.assertIn("max_tokens exceeded (1200 >= 1000)", report_md)
+
+        # Remote finalize_remote_done also surfaces Budget Warnings in report.md
+        rem_meta = swarmer.read_json(t_ok / "meta.json")
+        rem_meta["execution_target"] = "cloud-1"
+        rem_done, rem_report = swarmer_remote.finalize_remote_done(
+            rem_meta,
+            {"ssh": "cloud-1", "remote_cwd": "~/proj"},
+            {"returncode": 0, "summary": "Remote done"},
+            pull_artifacts=False,
+        )
+        self.assertEqual(rem_done["budget_warnings"], [warning])
+        self.assertIn("### Budget Warnings", rem_report)
+
+        # status & inspect surface budgets and budget_warnings
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=idle_rpc):
+            rc_st, out_st, err_st = _run_cli(["status", "--cwd", str(self.workspace)])
+            self.assertEqual(rc_st, 0, msg=err_st)
+            st_tasks = {t["task_id"]: t for t in json.loads(out_st)["tasks"]}
+            self.assertEqual(st_tasks["t-obs-ok"]["budgets"], budgets)
+            self.assertEqual(st_tasks["t-obs-ok"]["budget_warnings"], [warning])
+
+            rc_in, out_in, err_in = _run_cli(["inspect", "t-obs-ok"])
+            self.assertEqual(rc_in, 0, msg=err_in)
+            in_obj = json.loads(out_in)
+            self.assertEqual(in_obj["budgets"], budgets)
+            self.assertEqual(in_obj["budget_warnings"], [warning])
+
+        # stats includes budget_warnings_count and by_error_class["budget_limit"]
+        rc_stats, out_stats, err_stats = _run_cli(["stats", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_stats, 0, msg=err_stats)
+        stats_obj = json.loads(out_stats)
+        self.assertEqual(stats_obj["budget_warnings_count"], 2)
+        self.assertEqual(stats_obj["by_error_class"]["budget_limit"], 1)
+
+        # bootstrap omits budget line when all defaults are 0, includes when any > 0
+        rc_b0, out_b0, err_b0 = _run_cli(["bootstrap", "--json", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_b0, 0, msg=err_b0)
+        b0 = json.loads(out_b0)
+        self.assertEqual(b0["effective_config"]["default_max_runtime"], 0)
+        self.assertEqual(b0["effective_config"]["default_max_tokens"], 0)
+        self.assertEqual(b0["effective_config"]["default_max_compactions"], 0)
+        self.assertEqual(b0["effective_config"]["default_budget_action"], "pause")
+        self.assertNotIn("Budgets:", b0["markdown"])
+
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps({"budgets": {"max_runtime": 900, "max_tokens": 50000, "action": "warn"}}),
+            encoding="utf-8",
+        )
+        rc_b1, out_b1, err_b1 = _run_cli(["bootstrap", "--json", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_b1, 0, msg=err_b1)
+        b1 = json.loads(out_b1)
+        self.assertEqual(b1["effective_config"]["default_max_runtime"], 900)
+        self.assertEqual(b1["effective_config"]["default_max_tokens"], 50000)
+        self.assertEqual(b1["effective_config"]["default_budget_action"], "warn")
+        self.assertIn("Budgets:", b1["markdown"])
+        self.assertIn("runtime=900s", b1["markdown"])
+        self.assertIn("tokens=50,000", b1["markdown"])
+
+        # bootstrap fails open (exit 0 with defaults) on malformed project budgets
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps({"budgets": {"max_tokens": -5}}),
+            encoding="utf-8",
+        )
+        rc_bf, out_bf, err_bf = _run_cli(["bootstrap", "--json", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_bf, 0, msg=err_bf)
+        bf = json.loads(out_bf)
+        self.assertEqual(bf["effective_config"]["default_max_runtime"], 0)
+        self.assertEqual(bf["effective_config"]["default_max_tokens"], 0)
+        self.assertEqual(bf["effective_config"]["default_max_compactions"], 0)
+        self.assertEqual(bf["effective_config"]["default_budget_action"], "pause")
+
+    def test_verifier_regressions_symlinks_defaults_and_wait_cli(self) -> None:
+        proj_tpl_dir = self.workspace / ".swarmer" / "templates"
+        proj_tpl_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Symlink escaping .swarmer/templates/ skipped with warning in list and rejected (exit 2) in show
+        outside_tpl = self.root / "outside.json"
+        outside_tpl.write_text(
+            json.dumps(
+                {
+                    "name": "escape-link",
+                    "description": "outside",
+                    "steps": [{"id": "s1", "title": "S1", "brief": "escape"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (proj_tpl_dir / "escape-link.json").symlink_to(outside_tpl)
+
+        # 2. Malformed defaults.budgets skipped with warning in list and rejected (exit 2) in show
+        self._write_tpl(
+            proj_tpl_dir,
+            "bad-default-budget",
+            {
+                "name": "bad-default-budget",
+                "description": "malformed defaults.budgets",
+                "defaults": {"budgets": {"max_tokens": -1}},
+                "steps": [{"id": "s1", "title": "S1", "brief": "hi"}],
+            },
+        )
+
+        rc_ls, out_ls, err_ls = _run_cli(["template", "list", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_ls, 0, msg=err_ls)
+        ls_obj = json.loads(out_ls)
+        tpl_names = {t["name"] for t in ls_obj["templates"]}
+        self.assertNotIn("escape-link", tpl_names)
+        self.assertNotIn("bad-default-budget", tpl_names)
+        self.assertTrue(any("escape-link" in w for w in ls_obj["warnings"]))
+        self.assertTrue(any("bad-default-budget" in w for w in ls_obj["warnings"]))
+
+        rc_es, _, _ = _run_cli(["template", "show", "escape-link", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_es, 2)
+        rc_bd, _, _ = _run_cli(["template", "show", "bad-default-budget", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_bd, 2)
+
+        # 3. Non-ASCII Unicode digits rejected consistently
+        with self.assertRaises(ValueError):
+            swarmer_common.normalize_budget_int("\u0661\u0660")
+
+        # 4. wait --max-tokens 0 disables persisted task budget limit
+        t_dis = self._create_task(
+            "t-wait-zero",
+            "c-wait-zero",
+            extra_meta={
+                "budgets": {"max_runtime": 0, "max_tokens": 10, "max_compactions": 0, "action": "pause"},
+                "budget_warnings": [],
+            },
+        )
+        _write_transcript(
+            self.app_data,
+            "c-wait-zero",
+            [{"type": "PLANNER_RESPONSE", "input_tokens": 400, "output_tokens": 100}],
+        )
+
+        def running_rpc(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_RUNNING"}}
+            return {"conversations": []}
+
+        def finish_zero(_sec: float) -> None:
+            swarmer.atomic_write_json(t_dis / "DONE.json", {"schema_version": 1, "status": "ok"})
+            swarmer.atomic_write_text(t_dis / "report.md", "ZERO_DISABLED_OK\n")
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=running_rpc), mock.patch(
+            "time.sleep", side_effect=finish_zero
+        ):
+            rc_z, out_z, err_z = _run_cli(["wait", "t-wait-zero", "--max-tokens", "0", "--poll", "1"])
+        self.assertEqual(rc_z, 0, msg=err_z)
+        self.assertIn("ZERO_DISABLED_OK", out_z)
+
+        # 5. Multi-task wait returns exit 2 cleanly on invalid persisted budgets
+        self._create_task(
+            "t-mw-ok",
+            "c-mw-ok",
+            extra_meta={"budgets": {"max_runtime": 0, "max_tokens": 0, "max_compactions": 0, "action": "pause"}},
+        )
+        self._create_task(
+            "t-mw-bad",
+            "c-mw-bad",
+            extra_meta={"budgets": {"max_tokens": -5}},
+        )
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            rc_bad, _, err_bad = _run_cli(["wait", "t-mw-ok", "t-mw-bad", "--poll", "1"])
+            rpc_mock.assert_not_called()
+        self.assertEqual(rc_bad, 2)
+        self.assertIn("invalid_budgets", err_bad)
 
 
 if __name__ == "__main__":

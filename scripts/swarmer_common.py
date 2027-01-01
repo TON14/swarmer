@@ -19,6 +19,7 @@ from typing import Any
 SCHEMA_VERSION = 1
 
 VALID_AUTO_ARCHIVE_MODES = ("ok", "all", "off")
+VALID_BUDGET_ACTIONS = ("warn", "pause", "cancel")
 DEFAULT_MODEL = "gemini-helium-xhigh"
 DEFAULT_VERIFIER_MODEL = "gemini-helium-xhigh"
 CROSS_VERIFIER_MODEL = "gemini-4-neon-xhigh"
@@ -32,6 +33,10 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
     "default_fallback_model": CROSS_VERIFIER_MODEL,
     "default_verifier_model": "",
     "default_cross_verify": False,
+    "default_max_runtime": 0,
+    "default_max_tokens": 0,
+    "default_max_compactions": 0,
+    "default_budget_action": "pause",
 }
 
 MODEL_ALIASES: dict[str, str] = {
@@ -415,6 +420,269 @@ def should_auto_archive(policy_mode: str, status: str) -> bool:
     if m == "ok":
         return status == "ok"
     return False
+
+
+_BUDGET_INT_KEYS = ("max_runtime", "max_tokens", "max_compactions")
+_BUDGET_ALLOWED_KEYS = frozenset((*_BUDGET_INT_KEYS, "action", "budget_action"))
+
+
+def normalize_budget_int(value: Any, field_name: str = "budget") -> int:
+    """Validate and normalize a budget integer limit (>= 0; 0 disables).
+
+    Rejects booleans, floats, negative integers, and invalid strings with ValueError.
+    """
+    if isinstance(value, bool):
+        raise ValueError(
+            f"Invalid {field_name}: boolean {value!r} is not allowed; expected non-negative integer."
+        )
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError(f"Invalid {field_name}: {value} must be >= 0.")
+        return value
+    if isinstance(value, float):
+        raise ValueError(
+            f"Invalid {field_name}: float {value!r} is not allowed; expected non-negative integer."
+        )
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not re.fullmatch(r"[0-9]+", stripped):
+            raise ValueError(f"Invalid {field_name}: {value!r} is not a non-negative integer.")
+        return int(stripped)
+    raise ValueError(f"Invalid {field_name}: {value!r} is not a non-negative integer.")
+
+
+def normalize_budget_action(value: Any) -> str:
+    """Validate and normalize a budget breach action (case-insensitive strip)."""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Invalid budget action {value!r}; expected one of {list(VALID_BUDGET_ACTIONS)}."
+        )
+    normalized = value.strip().lower()
+    if normalized not in VALID_BUDGET_ACTIONS:
+        raise ValueError(
+            f"Invalid budget action {value!r}; expected one of {list(VALID_BUDGET_ACTIONS)}."
+        )
+    return normalized
+
+
+def _apply_budget_dict(target: dict[str, Any], raw: dict[str, Any], label: str) -> None:
+    unknown = set(raw.keys()) - _BUDGET_ALLOWED_KEYS
+    if unknown:
+        raise ValueError(
+            f"Unknown key(s) in {label}: {', '.join(sorted(str(k) for k in unknown))}."
+        )
+    for key in _BUDGET_INT_KEYS:
+        if key in raw and raw[key] is not None:
+            target[key] = normalize_budget_int(raw[key], field_name=key)
+    has_action = "action" in raw and raw["action"] is not None
+    has_budget_action = "budget_action" in raw and raw["budget_action"] is not None
+    if has_action and has_budget_action:
+        a1 = normalize_budget_action(raw["action"])
+        a2 = normalize_budget_action(raw["budget_action"])
+        if a1 != a2:
+            raise ValueError(
+                f"Conflicting 'action' ({a1!r}) and 'budget_action' ({a2!r}) in {label}."
+            )
+        target["action"] = a1
+    elif has_action:
+        target["action"] = normalize_budget_action(raw["action"])
+    elif has_budget_action:
+        target["action"] = normalize_budget_action(raw["budget_action"])
+
+
+def normalize_budgets_override(
+    raw: dict[str, Any] | None,
+    *,
+    base: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate an optional budgets dict and merge over `base` (or defaults)."""
+    result: dict[str, Any] = {
+        "max_runtime": int(DEFAULT_USER_CONFIG["default_max_runtime"]),
+        "max_tokens": int(DEFAULT_USER_CONFIG["default_max_tokens"]),
+        "max_compactions": int(DEFAULT_USER_CONFIG["default_max_compactions"]),
+        "action": str(DEFAULT_USER_CONFIG["default_budget_action"]),
+    }
+    if base is not None:
+        if not isinstance(base, dict):
+            raise ValueError(
+                f"Invalid base budgets: expected a JSON object, got {type(base).__name__}."
+            )
+        _apply_budget_dict(result, base, label="base budgets")
+    if raw is None:
+        return result
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"Invalid budgets: expected a JSON object, got {type(raw).__name__}."
+        )
+    _apply_budget_dict(result, raw, label="budgets")
+    return result
+
+
+def resolve_budget_policy(
+    project_cfg: dict[str, Any] | None = None,
+    cli_max_runtime: int | None = None,
+    cli_max_tokens: int | None = None,
+    cli_max_compactions: int | None = None,
+    cli_budget_action: str | None = None,
+    user_cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve effective budget policy with precedence:
+    CLI flag > `.swarmer.json` (`budgets` dict > top-level `default_max_*`/`default_budget_action`)
+    > user `config.json` (`load_user_config()` when `user_cfg is None`) > `DEFAULT_USER_CONFIG`.
+
+    Passing `0` via CLI explicitly disables a configured default limit.
+    """
+    pcfg = project_cfg if isinstance(project_cfg, dict) else {}
+    ucfg = load_user_config() if user_cfg is None else (user_cfg if isinstance(user_cfg, dict) else {})
+
+    result: dict[str, Any] = {
+        "max_runtime": int(DEFAULT_USER_CONFIG["default_max_runtime"]),
+        "max_tokens": int(DEFAULT_USER_CONFIG["default_max_tokens"]),
+        "max_compactions": int(DEFAULT_USER_CONFIG["default_max_compactions"]),
+        "action": str(DEFAULT_USER_CONFIG["default_budget_action"]),
+    }
+
+    for src in (ucfg, pcfg):
+        for key in _BUDGET_INT_KEYS:
+            top_key = f"default_{key}"
+            if top_key in src and src[top_key] is not None:
+                result[key] = normalize_budget_int(src[top_key], field_name=top_key)
+        if "default_budget_action" in src and src["default_budget_action"] is not None:
+            result["action"] = normalize_budget_action(src["default_budget_action"])
+
+    if "budgets" in pcfg and pcfg["budgets"] is not None:
+        result = normalize_budgets_override(pcfg["budgets"], base=result)
+
+    if cli_max_runtime is not None:
+        result["max_runtime"] = normalize_budget_int(cli_max_runtime, field_name="max_runtime")
+    if cli_max_tokens is not None:
+        result["max_tokens"] = normalize_budget_int(cli_max_tokens, field_name="max_tokens")
+    if cli_max_compactions is not None:
+        result["max_compactions"] = normalize_budget_int(
+            cli_max_compactions, field_name="max_compactions"
+        )
+    if cli_budget_action is not None:
+        result["action"] = normalize_budget_action(cli_budget_action)
+
+    return result
+
+
+def evaluate_budget(
+    budgets: dict[str, Any] | None,
+    elapsed_s: float | None,
+    total_tokens: int,
+    compactions: int,
+    cache_read_tokens: int = 0,
+) -> dict[str, Any]:
+    """Evaluate observed runtime, active tokens (excluding cache reads), and compactions
+    against budget limits (`limit > 0` and `observed >= limit`).
+    """
+    norm = normalize_budgets_override(budgets)
+    max_runtime = norm["max_runtime"]
+    max_tokens = norm["max_tokens"]
+    max_compactions = norm["max_compactions"]
+    action = norm["action"]
+
+    obs_elapsed = None if elapsed_s is None else float(elapsed_s)
+    obs_tokens = int(total_tokens)
+    obs_compactions = int(compactions)
+    obs_cache = int(cache_read_tokens)
+
+    breached_metrics: list[str] = []
+    if max_runtime > 0 and obs_elapsed is not None and obs_elapsed >= max_runtime:
+        breached_metrics.append("max_runtime")
+    if max_tokens > 0 and obs_tokens >= max_tokens:
+        breached_metrics.append("max_tokens")
+    if max_compactions > 0 and obs_compactions >= max_compactions:
+        breached_metrics.append("max_compactions")
+
+    return {
+        "exceeded": bool(breached_metrics),
+        "breached_metrics": breached_metrics,
+        "action": action,
+        "limits": {
+            "max_runtime": max_runtime,
+            "max_tokens": max_tokens,
+            "max_compactions": max_compactions,
+        },
+        "observed": {
+            "elapsed_s": obs_elapsed,
+            "total_tokens": obs_tokens,
+            "compactions": obs_compactions,
+            "cache_read_tokens": obs_cache,
+        },
+    }
+
+
+def append_budget_warnings(
+    existing: list[dict[str, Any]] | None,
+    eval_result: dict[str, Any],
+    scope: str = "task",
+    at: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Append deduplicated structured warnings for breached budget metrics.
+
+    Deduplicates per `(scope, metric)`. Returns `(updated_list, newly_added_list)`.
+    """
+    updated = [dict(w) for w in existing if isinstance(w, dict)] if isinstance(existing, list) else []
+    seen: set[tuple[str, str]] = {
+        (str(w.get("scope") or "task"), str(w.get("metric") or "")) for w in updated
+    }
+    newly_added: list[dict[str, Any]] = []
+
+    if not isinstance(eval_result, dict) or not eval_result.get("exceeded"):
+        return updated, newly_added
+
+    breached = eval_result.get("breached_metrics")
+    if not isinstance(breached, list) or not breached:
+        return updated, newly_added
+
+    limits = eval_result.get("limits") if isinstance(eval_result.get("limits"), dict) else {}
+    observed = eval_result.get("observed") if isinstance(eval_result.get("observed"), dict) else {}
+    action = str(eval_result.get("action") or DEFAULT_USER_CONFIG["default_budget_action"])
+    ts = at or now_iso()
+
+    for raw_metric in breached:
+        metric = str(raw_metric)
+        key = (scope, metric)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        limit_val = limits.get(metric, 0)
+        if metric == "max_runtime":
+            obs_val: Any = observed.get("elapsed_s")
+            obs_fmt = f"{float(obs_val):.1f}s" if isinstance(obs_val, (int, float)) else str(obs_val)
+            message = f"{scope} budget exceeded ({metric}): {obs_fmt} >= {limit_val}s (action={action})"
+        elif metric == "max_tokens":
+            obs_val = observed.get("total_tokens", 0)
+            message = (
+                f"{scope} budget exceeded ({metric}): {obs_val} >= {limit_val} "
+                f"active tokens (action={action})"
+            )
+        elif metric == "max_compactions":
+            obs_val = observed.get("compactions", 0)
+            message = (
+                f"{scope} budget exceeded ({metric}): {obs_val} >= {limit_val} "
+                f"compactions (action={action})"
+            )
+        else:
+            obs_val = observed.get(metric)
+            message = f"{scope} budget exceeded ({metric}): {obs_val} >= {limit_val} (action={action})"
+
+        entry = {
+            "metric": metric,
+            "action": action,
+            "limit": limit_val,
+            "observed": obs_val,
+            "at": ts,
+            "scope": scope,
+            "message": message,
+        }
+        updated.append(entry)
+        newly_added.append(entry)
+
+    return updated, newly_added
 
 
 def atomic_write_text(path: Path, content: str) -> None:
@@ -867,6 +1135,108 @@ def live_conversation_snapshot(
         "running_workers_count": len(running_workers),
         "any_running": any_running,
         "error": error,
+    }
+
+
+def _empty_transcript_summary() -> dict[str, Any]:
+    return {
+        "exists": False,
+        "steps": 0,
+        "models": [],
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 0,
+        "last_context_tokens": 0,
+        "max_context_tokens": 0,
+        "compaction_count": 0,
+        "last_assistant_text": "",
+        "swarm_link": "",
+        "recent_errors": [],
+        "mtime": 0.0,
+    }
+
+
+def _summarize_transcript_cached(
+    conversation_id: str,
+    cache: dict[str, tuple[int, int, dict[str, Any]]] | None,
+) -> dict[str, Any]:
+    path = transcript_path_for(conversation_id)
+    if cache is None:
+        return summarize_transcript(conversation_id, explicit_path=path)
+    key = str(path)
+    try:
+        st = path.stat()
+    except OSError:
+        cache.pop(key, None)
+        return _empty_transcript_summary()
+    cached = cache.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    summary = summarize_transcript(conversation_id, explicit_path=path)
+    cache[key] = (st.st_mtime_ns, st.st_size, summary)
+    return summary
+
+
+def collect_total_tokens_cached(
+    conversation_id: str,
+    workers: list[dict[str, Any]] | None = None,
+    cache: dict[str, tuple[int, int, dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Collect coordinator + worker token/compaction stats using an mtime+size cache.
+
+    `cache` maps transcript path strings to `(mtime_ns, size, summary_dict)`.
+    Returns all keys from `collect_total_tokens` plus `total_tokens` (active
+    input + output excluding `cache_read_tokens`), `cache_read_tokens`, and `compactions`.
+    """
+    worker_list = workers if isinstance(workers, list) else []
+    coord = _summarize_transcript_cached(conversation_id, cache)
+    total_in = coord["input_tokens"]
+    total_cache = coord["cache_read_tokens"]
+    total_out = coord["output_tokens"]
+    coord_comp = coord["compaction_count"]
+    worker_comp = 0
+    max_ctx = coord["max_context_tokens"]
+    models = set(coord["models"])
+    worker_models: dict[str, list[str]] = {}
+    observed_worker_models: set[str] = set()
+
+    for w in worker_list:
+        if not isinstance(w, dict):
+            continue
+        wid = w.get("id", "")
+        if not wid:
+            continue
+        ws = _summarize_transcript_cached(wid, cache)
+        total_in += ws["input_tokens"]
+        total_cache += ws["cache_read_tokens"]
+        total_out += ws["output_tokens"]
+        worker_comp += ws["compaction_count"]
+        if ws["max_context_tokens"] > max_ctx:
+            max_ctx = ws["max_context_tokens"]
+        models.update(ws["models"])
+        worker_models[wid] = ws["models"]
+        observed_worker_models.update(ws["models"])
+
+    total_compactions = coord_comp + worker_comp
+    return {
+        "coord_input_tokens": coord["input_tokens"],
+        "coord_cache_read_tokens": coord["cache_read_tokens"],
+        "coord_output_tokens": coord["output_tokens"],
+        "total_input_tokens": total_in,
+        "total_cache_read_tokens": total_cache,
+        "total_output_tokens": total_out,
+        "total_tokens": total_in + total_out,
+        "cache_read_tokens": total_cache,
+        "coord_compactions": coord_comp,
+        "worker_compactions": worker_comp,
+        "total_compactions": total_compactions,
+        "compactions": total_compactions,
+        "coord_max_context_tokens": coord["max_context_tokens"],
+        "max_context_tokens": max_ctx,
+        "models_used": sorted(models),
+        "observed_worker_models": sorted(observed_worker_models),
+        "worker_models": worker_models,
+        "workers_count": len(worker_list),
     }
 
 

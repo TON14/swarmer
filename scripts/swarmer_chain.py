@@ -33,13 +33,19 @@ from typing import Any, Callable
 from swarmer_common import (
     DEFAULT_MODEL,
     SCHEMA_VERSION,
+    append_budget_warnings,
     atomic_write_json,
     atomic_write_text,
+    collect_total_tokens,
+    collect_total_tokens_cached,
+    evaluate_budget,
     get_active_cooldown,
     load_project_config,
+    normalize_budgets_override,
     now_iso,
     project_key,
     read_json,
+    resolve_budget_policy,
     resolve_model,
     state_root,
     tasks_dir,
@@ -461,6 +467,297 @@ def _clip(text: str, max_chars: int) -> str:
     return clean[: max_chars - 3].rstrip() + "..."
 
 
+def _nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return iv if iv > 0 else 0
+
+
+def _has_budget_limit(budgets: Any) -> bool:
+    if not isinstance(budgets, dict):
+        return False
+    for key in ("max_runtime", "max_tokens", "max_compactions"):
+        v = budgets.get(key)
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            return True
+    return False
+
+
+def _parse_iso_ts(raw: Any) -> float:
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return 0.0
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _compute_elapsed_s(record: dict[str, Any], *, now_ts: float | None = None) -> float | None:
+    start_ts = 0.0
+    raw_ts = record.get("created_ts")
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and float(raw_ts) > 0:
+        start_ts = float(raw_ts)
+    else:
+        start_ts = _parse_iso_ts(record.get("created_at"))
+    if start_ts <= 0:
+        return None
+    cur = time.time() if now_ts is None else float(now_ts)
+    return max(0.0, round(cur - start_ts, 3))
+
+
+def _chain_lock_path(chain_id: str) -> Path:
+    d = state_root() / "locks"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"chain-{chain_id}.lock"
+
+
+def _extract_budget_override_subset(
+    raw: dict[str, Any],
+    normalized: dict[str, Any],
+) -> dict[str, Any]:
+    subset: dict[str, Any] = {}
+    for key in ("max_runtime", "max_tokens", "max_compactions"):
+        if key in raw and raw[key] is not None:
+            subset[key] = normalized[key]
+    if "action" in raw and raw["action"] is not None:
+        subset["action"] = normalized["action"]
+    elif "budget_action" in raw and raw["budget_action"] is not None:
+        subset["action"] = normalized["action"]
+    return subset
+
+
+def _extract_recorded_telemetry(rec: dict[str, Any]) -> tuple[int, int, int, int, bool]:
+    """Return `(active_tokens, cache_read_tokens, compactions, _, has_telemetry)`."""
+    tok = rec.get("tokens") if isinstance(rec.get("tokens"), dict) else {}
+    keys = (
+        "total_input_tokens",
+        "total_output_tokens",
+        "total_tokens",
+        "total_cache_read_tokens",
+        "total_compactions",
+    )
+    has_tel = any(k in tok for k in keys) or any(k in rec for k in keys)
+    if not has_tel:
+        return 0, 0, 0, 0, False
+
+    has_in = "total_input_tokens" in tok or "total_input_tokens" in rec
+    has_out = "total_output_tokens" in tok or "total_output_tokens" in rec
+    in_t = _nonneg_int(tok["total_input_tokens"] if "total_input_tokens" in tok else rec.get("total_input_tokens"))
+    out_t = _nonneg_int(tok["total_output_tokens"] if "total_output_tokens" in tok else rec.get("total_output_tokens"))
+    cache_t = _nonneg_int(
+        tok["total_cache_read_tokens"] if "total_cache_read_tokens" in tok else rec.get("total_cache_read_tokens")
+    )
+    comp = _nonneg_int(tok["total_compactions"] if "total_compactions" in tok else rec.get("total_compactions"))
+    if has_in or has_out:
+        active_tokens = in_t + out_t
+    else:
+        active_tokens = _nonneg_int(tok["total_tokens"] if "total_tokens" in tok else rec.get("total_tokens"))
+    return active_tokens, cache_t, comp, 0, True
+
+
+def _collect_tokens_for_task(
+    cid: str,
+    meta_d: dict[str, Any],
+    *,
+    cache: dict[str, Any] | None,
+    workers_by_conv: dict[str, list[dict[str, Any]]] | None,
+) -> tuple[int, int, int]:
+    """Return `(active_tokens, cache_read_tokens, compactions)` without RPC."""
+    workers: list[dict[str, Any]] = []
+    if workers_by_conv and isinstance(workers_by_conv.get(cid), list):
+        workers = list(workers_by_conv[cid])
+    elif isinstance(meta_d.get("workers"), list):
+        workers = [w for w in meta_d["workers"] if isinstance(w, dict)]
+
+    if cache is not None:
+        tok = collect_total_tokens_cached(cid, workers, cache=cache)
+    else:
+        tok = collect_total_tokens(cid, workers)
+    if not isinstance(tok, dict):
+        return 0, 0, 0
+    in_t = _nonneg_int(tok.get("total_input_tokens"))
+    out_t = _nonneg_int(tok.get("total_output_tokens"))
+    if "total_input_tokens" in tok or "total_output_tokens" in tok:
+        active_tokens = in_t + out_t
+    else:
+        active_tokens = _nonneg_int(tok.get("total_tokens"))
+    cache_t = _nonneg_int(
+        tok["total_cache_read_tokens"]
+        if "total_cache_read_tokens" in tok
+        else tok.get("cache_read_tokens")
+    )
+    comp = _nonneg_int(
+        tok["total_compactions"]
+        if "total_compactions" in tok
+        else tok.get("compactions")
+    )
+    return active_tokens, cache_t, comp
+
+
+def compute_chain_usage(
+    chain_id: str,
+    cache: dict[str, Any] | None = None,
+    *,
+    include_live_transcripts: bool = True,
+    workers_by_conv: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Compute cumulative elapsed runtime, active tokens, compactions, and cache reads for a chain.
+
+    Finalized tasks are counted once (DONE.json takes precedence over STOPPED.json)
+    using recorded telemetry (or live transcript fallback if telemetry is absent).
+    Active (non-finalized, non-queued) tasks read transcripts only when
+    `include_live_transcripts=True` and a local `conversation_id` is present.
+    """
+    record = load_chain_record(chain_id)
+    if record is None:
+        return {
+            "elapsed_s": None,
+            "total_tokens": 0,
+            "compactions": 0,
+            "cache_read_tokens": 0,
+            "per_step": {},
+        }
+
+    elapsed_s = _compute_elapsed_s(record)
+    troot = _tasks_root_no_mkdir()
+    total_tokens = 0
+    total_compactions = 0
+    total_cache_read = 0
+    per_step: dict[str, dict[str, Any]] = {}
+
+    for rec_step in record.get("steps") or []:
+        tid = str(rec_step.get("task_id") or "").strip()
+        sid = str(rec_step.get("id") or tid)
+        if not tid or not _is_safe_id(tid):
+            continue
+        tdir = troot / tid
+        meta = read_json(tdir / "meta.json")
+        done = read_json(tdir / "DONE.json")
+        stopped = read_json(tdir / "STOPPED.json")
+        meta_d = meta if isinstance(meta, dict) else {}
+        done_d = done if isinstance(done, dict) else None
+        stopped_d = stopped if isinstance(stopped, dict) else None
+
+        cid = str(
+            meta_d.get("conversation_id")
+            or (done_d or {}).get("conversation_id")
+            or (stopped_d or {}).get("conversation_id")
+            or ""
+        ).strip()
+        step_tokens = 0
+        step_cache = 0
+        step_comp = 0
+        source = "none"
+        status = "unknown"
+
+        if done_d is not None:
+            status = f"done:{done_d.get('status') or 'unknown'}"
+            tel_tok, tel_cache, tel_comp, _, has_tel = _extract_recorded_telemetry(done_d)
+            if has_tel:
+                step_tokens, step_cache, step_comp = tel_tok, tel_cache, tel_comp
+                source = "done_json"
+            elif include_live_transcripts and cid and not cid.startswith("remote:"):
+                step_tokens, step_cache, step_comp = _collect_tokens_for_task(
+                    cid, meta_d, cache=cache, workers_by_conv=workers_by_conv
+                )
+                source = "transcript_fallback"
+        elif stopped_d is not None:
+            status = f"stopped:{stopped_d.get('error_class') or 'stopped'}"
+            tel_tok, tel_cache, tel_comp, _, has_tel = _extract_recorded_telemetry(stopped_d)
+            if has_tel:
+                step_tokens, step_cache, step_comp = tel_tok, tel_cache, tel_comp
+                source = "stopped_json"
+            elif include_live_transcripts and cid and not cid.startswith("remote:"):
+                step_tokens, step_cache, step_comp = _collect_tokens_for_task(
+                    cid, meta_d, cache=cache, workers_by_conv=workers_by_conv
+                )
+                source = "transcript_fallback"
+        elif is_task_queued(meta_d):
+            status = "queued"
+            source = "queued"
+        elif meta_d:
+            status = str(meta_d.get("state") or "active")
+            if include_live_transcripts and cid and not cid.startswith("remote:"):
+                step_tokens, step_cache, step_comp = _collect_tokens_for_task(
+                    cid, meta_d, cache=cache, workers_by_conv=workers_by_conv
+                )
+                source = "live_transcript"
+
+        total_tokens += step_tokens
+        total_compactions += step_comp
+        total_cache_read += step_cache
+        per_step[sid] = {
+            "task_id": tid,
+            "status": status,
+            "source": source,
+            "total_tokens": step_tokens,
+            "compactions": step_comp,
+            "cache_read_tokens": step_cache,
+        }
+
+    return {
+        "elapsed_s": elapsed_s,
+        "total_tokens": total_tokens,
+        "compactions": total_compactions,
+        "cache_read_tokens": total_cache_read,
+        "per_step": per_step,
+    }
+
+
+def update_chain_budget_warnings(
+    chain_id: str,
+    eval_result: dict[str, Any],
+    scope: str = "chain",
+) -> list[dict[str, Any]]:
+    """Atomically append deduplicated budget warnings to `chains/<chain_id>.json`."""
+    cid = str(chain_id or "").strip()
+    if not _is_safe_id(cid):
+        return []
+    lock_path = _chain_lock_path(cid)
+    if not acquire_file_lock(lock_path, stale_seconds=30.0, wait_seconds=10.0, poll=0.05):
+        print(
+            f"[swarmer] warning: could not acquire chain lock for budget warnings ({cid})",
+            file=sys.stderr,
+        )
+        return []
+    try:
+        record = load_chain_record(cid)
+        if record is None:
+            return []
+        existing = record.get("budget_warnings")
+        updated, newly_added = append_budget_warnings(existing, eval_result, scope=scope)
+        if newly_added or not isinstance(existing, list):
+            record["budget_warnings"] = updated
+            record["updated_at"] = now_iso()
+            save_chain_record(record)
+        return newly_added
+    finally:
+        _release_lock_if_owned(lock_path)
+
+
+def _append_task_budget_warnings(
+    tdir: Path,
+    eval_result: dict[str, Any],
+    scope: str = "chain",
+) -> list[dict[str, Any]]:
+    meta_path = tdir / "meta.json"
+    meta = read_json(meta_path)
+    if not isinstance(meta, dict):
+        return []
+    existing = meta.get("budget_warnings")
+    updated, newly_added = append_budget_warnings(existing, eval_result, scope=scope)
+    if newly_added or not isinstance(existing, list):
+        meta["budget_warnings"] = updated
+        atomic_write_json(meta_path, meta)
+    return newly_added
+
+
 def build_upstream_context(dep_ids: list[str]) -> str:
     deps = parse_depends_on(dep_ids)
     if not deps:
@@ -591,6 +888,7 @@ def queue_dependent_task(
     on_dep_failure: str,
     spawn_spec: dict[str, Any],
     chain_id: str = "",
+    budgets: dict[str, Any] | None = None,
     start_watcher: bool = True,
     script_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -614,6 +912,12 @@ def queue_dependent_task(
     atomic_write_text(brief_path, brief_text)
 
     spec_copy = dict(spawn_spec)
+    eff_budgets: dict[str, Any] | None = None
+    if isinstance(budgets, dict):
+        eff_budgets = dict(budgets)
+        spec_copy["budgets"] = dict(eff_budgets)
+    elif isinstance(spec_copy.get("budgets"), dict):
+        eff_budgets = dict(spec_copy["budgets"])
     cwd_str = str(Path(str(spec_copy.get("cwd") or os.getcwd())).resolve())
     proj_id = str(spec_copy.get("project_id") or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
     pkey = str(spec_copy.get("project_key") or project_key(proj_id, cwd_str))
@@ -651,6 +955,9 @@ def queue_dependent_task(
         "brief_path": str(brief_path),
         "brief_raw_path": str(brief_raw_path),
     }
+    if eff_budgets is not None:
+        meta["budgets"] = eff_budgets
+        meta["budget_warnings"] = []
     atomic_write_json(tdir / "meta.json", meta)
 
     watcher_pid = 0
@@ -883,6 +1190,64 @@ def step_queued_task(
         if (tdir / "DONE.json").exists() or not is_task_queued(meta):
             return {"state": "already_launched", "task_id": task_id}
 
+        # Check chain-level budget BEFORE auto-merging deps or calling spawn_fn (zero RPC when blocked).
+        if chain_id:
+            chain_rec = load_chain_record(chain_id)
+            chain_budgets = chain_rec.get("budgets") if isinstance(chain_rec, dict) else None
+            if _has_budget_limit(chain_budgets):
+                assert isinstance(chain_budgets, dict)
+                need_tokens = (
+                    _nonneg_int(chain_budgets.get("max_tokens")) > 0
+                    or _nonneg_int(chain_budgets.get("max_compactions")) > 0
+                )
+                usage = compute_chain_usage(chain_id, include_live_transcripts=need_tokens)
+                eval_res = evaluate_budget(
+                    chain_budgets,
+                    usage["elapsed_s"],
+                    usage["total_tokens"],
+                    usage["compactions"],
+                    cache_read_tokens=usage["cache_read_tokens"],
+                )
+                if eval_res.get("exceeded"):
+                    action = str(eval_res.get("action") or "pause")
+                    breached = ",".join(str(m) for m in (eval_res.get("breached_metrics") or []))
+                    newly_chain = update_chain_budget_warnings(chain_id, eval_res, scope="chain")
+                    newly_task = _append_task_budget_warnings(tdir, eval_res, scope="chain")
+                    meta_refreshed = read_json(tdir / "meta.json")
+                    if isinstance(meta_refreshed, dict):
+                        meta = meta_refreshed
+                    if action == "warn":
+                        for w in (newly_chain or newly_task):
+                            print(
+                                f"[swarmer] chain budget warning ({chain_id}): {w.get('message') or breached}",
+                                file=sys.stderr,
+                            )
+                    else:
+                        stopped_now = read_json(tdir / "STOPPED.json")
+                        if isinstance(stopped_now, dict):
+                            return {"state": "cancelled", "task_id": task_id, "stopped": stopped_now}
+                        reason = f"chain_budget_exceeded:{breached}"
+                        _record_stopped(
+                            tdir,
+                            {
+                                "task_id": task_id,
+                                "status": "stopped",
+                                "error_class": "budget_limit",
+                                "reason": reason,
+                                "error": f"Chain `{chain_id}` exceeded budget ({breached}); action={action}",
+                                "budget_status": eval_res,
+                                "stopped_at": now_iso(),
+                            },
+                        )
+                        return {
+                            "state": "stopped",
+                            "task_id": task_id,
+                            "status": "stopped",
+                            "reason": reason,
+                            "error_class": "budget_limit",
+                            "budget_status": eval_res,
+                        }
+
         merged_deps: list[dict[str, Any]] = []
         if auto_merge_deps:
             for dep_id in depends_on:
@@ -1078,6 +1443,10 @@ def step_queued_task(
             "watcher_pid": int(meta.get("watcher_pid") or 0),
             "merged_dependencies": merged_deps,
         }
+        if isinstance(meta.get("budgets"), dict):
+            extra_meta["budgets"] = dict(meta["budgets"])
+        if isinstance(meta.get("budget_warnings"), list):
+            extra_meta["budget_warnings"] = list(meta["budget_warnings"])
         spawn_kwargs: dict[str, Any] = {
             "title": str(spawn_spec.get("title") or meta.get("title") or task_id),
             "brief_text": enriched_brief,
@@ -1253,6 +1622,23 @@ def validate_chain_spec(
             "message": f"Invalid on_dep_failure `{chain_on_dep_failure}`; expected one of {list(VALID_ON_DEP_FAILURE)}.",
         }
 
+    chain_budgets_overrides: dict[str, Any] = {}
+    chain_budgets_norm: dict[str, Any] | None = None
+    for budget_src_label, raw_budgets in (
+        ("defaults.budgets", defaults.get("budgets")),
+        ("budgets", spec.get("budgets")),
+    ):
+        if raw_budgets is None:
+            continue
+        if not isinstance(raw_budgets, dict):
+            raise ValueError(f"Invalid `{budget_src_label}`: expected a JSON object.")
+        norm_b = normalize_budgets_override(raw_budgets)
+        chain_budgets_overrides.update(_extract_budget_override_subset(raw_budgets, norm_b))
+    if "budgets" in spec and spec["budgets"] is not None or (
+        "budgets" in defaults and defaults["budgets"] is not None
+    ):
+        chain_budgets_norm = normalize_budgets_override(chain_budgets_overrides)
+
     ordered_ids: list[str] = []
     seen_ids: set[str] = set()
     for idx, step in enumerate(steps_raw):
@@ -1418,6 +1804,21 @@ def validate_chain_spec(
         raw_auto_archive = _pick(step, "auto_archive", default=None)
         auto_archive_override = "off" if keep_open else raw_auto_archive
 
+        raw_step_budgets = step.get("budgets")
+        step_budgets_norm: dict[str, Any] | None = None
+        step_budgets_overrides: dict[str, Any] = {}
+        if raw_step_budgets is not None:
+            if not isinstance(raw_step_budgets, dict):
+                raise ValueError(f"Step `{sid}` has invalid `budgets`: expected a JSON object.")
+            step_budgets_norm = normalize_budgets_override(
+                raw_step_budgets,
+                base=chain_budgets_norm,
+            )
+            step_budgets_overrides = _extract_budget_override_subset(
+                raw_step_budgets,
+                normalize_budgets_override(raw_step_budgets),
+            )
+
         normalized_steps.append(
             {
                 "id": sid,
@@ -1437,6 +1838,8 @@ def validate_chain_spec(
                 "strict_sync": bool(_pick(step, "strict_sync", default=False)),
                 "skip_preflight": bool(_pick(step, "skip_preflight", default=False)),
                 "force": bool(_pick(step, "force", default=False)),
+                "budgets": step_budgets_norm,
+                "budgets_overrides": step_budgets_overrides,
                 "depends_on": deps,
                 "internal_depends_on": internal_deps,
                 "external_depends_on": external_deps,
@@ -1485,6 +1888,8 @@ def validate_chain_spec(
         "auto_merge": chain_auto_merge,
         "merge_strategy": chain_merge_strategy,
         "on_dep_failure": chain_on_dep_failure,
+        "budgets": chain_budgets_norm,
+        "budgets_overrides": chain_budgets_overrides,
         "layers": layers,
         "steps": normalized_steps,
         "step_map": {s["id"]: s for s in normalized_steps},
@@ -1498,6 +1903,10 @@ def execute_chain_run(
     auto_merge: bool | None = None,
     merge_strategy: str | None = None,
     on_dep_failure: str | None = None,
+    cli_max_runtime: int | None = None,
+    cli_max_tokens: int | None = None,
+    cli_max_compactions: int | None = None,
+    cli_budget_action: str | None = None,
     cwd: str | None = None,
     project_id: str | None = None,
     parent_coordinator_id: str = "",
@@ -1522,7 +1931,18 @@ def execute_chain_run(
         if defaults_eff:
             spec_eff["defaults"] = defaults_eff
 
-    validated = validate_chain_spec(spec_eff, base_dir=base_dir)
+    try:
+        validated = validate_chain_spec(spec_eff, base_dir=base_dir)
+    except ValueError as exc:
+        return (
+            {
+                "ok": False,
+                "exit_code": 2,
+                "error": "invalid_budgets",
+                "message": str(exc),
+            },
+            2,
+        )
     if not validated.get("ok"):
         return validated, int(validated.get("exit_code", 2))
 
@@ -1534,6 +1954,45 @@ def execute_chain_run(
     cwd_str = str(Path(cwd or os.getcwd()).resolve())
     proj_id = (project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
     pkey = project_key(proj_id, cwd_str)
+
+    try:
+        project_cfg, _ = load_project_config(Path(cwd_str))
+    except RuntimeError:
+        project_cfg = {}
+
+    try:
+        # Precedence for chain-level budgets: CLI > spec.budgets > .swarmer.json > user config > defaults.
+        base_budgets = resolve_budget_policy(project_cfg)
+        chain_budgets = normalize_budgets_override(
+            validated.get("budgets_overrides") or None,
+            base=base_budgets,
+        )
+        cli_override: dict[str, Any] = {}
+        if cli_max_runtime is not None:
+            cli_override["max_runtime"] = cli_max_runtime
+        if cli_max_tokens is not None:
+            cli_override["max_tokens"] = cli_max_tokens
+        if cli_max_compactions is not None:
+            cli_override["max_compactions"] = cli_max_compactions
+        if cli_budget_action is not None:
+            cli_override["action"] = cli_budget_action
+        if cli_override:
+            chain_budgets = normalize_budgets_override(cli_override, base=chain_budgets)
+
+        step_budgets_map: dict[str, dict[str, Any]] = {}
+        for step in validated["steps"]:
+            ov = step.get("budgets_overrides") or None
+            step_budgets_map[step["id"]] = normalize_budgets_override(ov, base=chain_budgets)
+    except ValueError as exc:
+        return (
+            {
+                "ok": False,
+                "exit_code": 2,
+                "error": "invalid_budgets",
+                "message": str(exc),
+            },
+            2,
+        )
 
     chain_id = make_chain_id(validated["name"])
     id_to_task_id: dict[str, str] = {}
@@ -1558,6 +2017,7 @@ def execute_chain_run(
                 "merge_strategy": step["merge_strategy"],
                 "on_dep_failure": step["on_dep_failure"],
                 "launch_mode": launch_mode,
+                "budgets": dict(step_budgets_map[sid]),
             }
         )
 
@@ -1571,6 +2031,8 @@ def execute_chain_run(
         "auto_merge": validated["auto_merge"],
         "merge_strategy": validated["merge_strategy"],
         "on_dep_failure": validated["on_dep_failure"],
+        "budgets": dict(chain_budgets),
+        "budget_warnings": [],
         "layers": validated["layers"],
         "steps": record_steps,
         "created_at": ts,
@@ -1592,6 +2054,7 @@ def execute_chain_run(
             step = step_map[sid]
             step_task_id = id_to_task_id[sid]
             mapped_deps = [id_to_task_id.get(d, d) for d in step["depends_on"]]
+            step_budgets = dict(step_budgets_map[sid])
 
             spawn_spec = {
                 "title": step["title"],
@@ -1609,6 +2072,7 @@ def execute_chain_run(
                 "strict_sync": step["strict_sync"],
                 "skip_preflight": step["skip_preflight"],
                 "force": step["force"],
+                "budgets": dict(step_budgets),
                 "allow_nested": allow_nested,
                 "parent_coordinator_id": parent_coordinator_id,
                 "project_id": proj_id,
@@ -1650,6 +2114,8 @@ def execute_chain_run(
                                 "auto_merge_deps": step["auto_merge_deps"],
                                 "merge_strategy": step["merge_strategy"],
                                 "on_dep_failure": step["on_dep_failure"],
+                                "budgets": dict(step_budgets),
+                                "budget_warnings": [],
                                 "queued": False,
                                 "launched": True,
                                 "launched_at": now_iso(),
@@ -1687,6 +2153,8 @@ def execute_chain_run(
                                 "chain_id": chain_id,
                                 "chain_step_id": sid,
                                 "depends_on": [],
+                                "budgets": dict(step_budgets),
+                                "budget_warnings": [],
                             },
                         )
                     if not (tdir / "STOPPED.json").exists():
@@ -1720,20 +2188,30 @@ def execute_chain_run(
                     on_dep_failure=step["on_dep_failure"],
                     spawn_spec=spawn_spec,
                     chain_id=chain_id,
+                    budgets=step_budgets,
                     start_watcher=start_watcher,
                     script_path=sp,
                 )
                 queued_steps.append(step_task_id)
 
-    record["launch_errors"] = launch_errors
-    record["updated_at"] = now_iso()
-    save_chain_record(record)
+    lock_path = _chain_lock_path(chain_id)
+    got_lock = acquire_file_lock(lock_path, stale_seconds=30.0, wait_seconds=10.0, poll=0.05)
+    try:
+        latest = load_chain_record(chain_id) if got_lock else None
+        target_rec = latest if isinstance(latest, dict) else record
+        target_rec["launch_errors"] = launch_errors
+        target_rec["updated_at"] = now_iso()
+        save_chain_record(target_rec)
+    finally:
+        if got_lock:
+            _release_lock_if_owned(lock_path)
 
     result = {
         "ok": not launch_errors,
         "status": "partial_launch_failure" if launch_errors else "started",
         "chain_id": chain_id,
         "name": validated["name"],
+        "budgets": dict(chain_budgets),
         "layers": validated["layers"],
         "tasks": id_to_task_id,
         "steps": record_steps,
@@ -1749,10 +2227,20 @@ def execute_chain_run(
 def build_chain_status(
     chain_id: str,
     live_snap_fn: Callable[[str], dict[str, Any]] | None = None,
+    *,
+    include_budget_usage: bool = True,
+    token_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     record = load_chain_record(chain_id)
     if record is None:
         return None
+
+    budgets = record.get("budgets") if isinstance(record.get("budgets"), dict) else None
+    budget_warnings = (
+        list(record.get("budget_warnings") or [])
+        if isinstance(record.get("budget_warnings"), list)
+        else []
+    )
 
     troot = _tasks_root_no_mkdir()
     step_statuses: list[dict[str, Any]] = []
@@ -1832,29 +2320,33 @@ def build_chain_status(
             state = "unknown"
             counts["running"] += 1
 
-        step_statuses.append(
-            {
-                "id": str(rec_step.get("id") or tid),
-                "task_id": tid,
-                "title": str(rec_step.get("title") or meta_d.get("title") or tid),
-                "layer": int(rec_step.get("layer") or 0),
-                "depends_on": list(rec_step.get("depends_on") or []),
-                "depends_on_tasks": list(rec_step.get("depends_on_tasks") or []),
-                "state": state,
-                "queued": queued,
-                "terminal": terminal,
-                "ok": ok,
-                "conversation_id": cid,
-                "watcher_pid": watcher_pid or None,
-                "watcher_alive": watcher_alive,
-                "merged_commit": str(meta_d.get("merged_commit") or (done_d or {}).get("merged_commit") or ""),
-                "error_class": error_class,
-                "reason": reason,
-                "summary": summary,
-                "completed_at": (done_d or {}).get("completed_at") if done_d else None,
-                "stopped_at": (stopped_d or {}).get("stopped_at") if stopped_d else None,
-            }
-        )
+        step_entry: dict[str, Any] = {
+            "id": str(rec_step.get("id") or tid),
+            "task_id": tid,
+            "title": str(rec_step.get("title") or meta_d.get("title") or tid),
+            "layer": int(rec_step.get("layer") or 0),
+            "depends_on": list(rec_step.get("depends_on") or []),
+            "depends_on_tasks": list(rec_step.get("depends_on_tasks") or []),
+            "state": state,
+            "queued": queued,
+            "terminal": terminal,
+            "ok": ok,
+            "conversation_id": cid,
+            "watcher_pid": watcher_pid or None,
+            "watcher_alive": watcher_alive,
+            "merged_commit": str(meta_d.get("merged_commit") or (done_d or {}).get("merged_commit") or ""),
+            "error_class": error_class,
+            "reason": reason,
+            "summary": summary,
+            "completed_at": (done_d or {}).get("completed_at") if done_d else None,
+            "stopped_at": (stopped_d or {}).get("stopped_at") if stopped_d else None,
+        }
+        step_budgets = meta_d.get("budgets") if isinstance(meta_d.get("budgets"), dict) else rec_step.get("budgets")
+        if isinstance(step_budgets, dict):
+            step_entry["budgets"] = dict(step_budgets)
+        if isinstance(meta_d.get("budget_warnings"), list):
+            step_entry["budget_warnings"] = list(meta_d["budget_warnings"])
+        step_statuses.append(step_entry)
 
     total = counts["total"]
     all_terminal = total > 0 and (counts["done_ok"] + counts["failed"] + counts["cancelled"] == total)
@@ -1874,7 +2366,7 @@ def build_chain_status(
     else:
         chain_state = "unknown"
 
-    return {
+    out: dict[str, Any] = {
         "chain_id": str(record.get("chain_id") or chain_id),
         "name": str(record.get("name") or chain_id),
         "state": chain_state,
@@ -1883,10 +2375,15 @@ def build_chain_status(
         "updated_at": record.get("updated_at"),
         "cancelled_at": record.get("cancelled_at"),
         "cancel_reason": str(record.get("cancel_reason") or ""),
+        "budgets": dict(budgets) if budgets is not None else None,
+        "budget_warnings": budget_warnings,
         "layers": list(record.get("layers") or []),
         "counts": counts,
         "steps": step_statuses,
     }
+    if include_budget_usage and _has_budget_limit(budgets):
+        out["budget_usage"] = compute_chain_usage(chain_id, cache=token_cache)
+    return out
 
 
 def format_chain_wait_report(status_obj: dict[str, Any]) -> str:
@@ -1900,8 +2397,48 @@ def format_chain_wait_report(status_obj: dict[str, Any]) -> str:
             f"cancelled={counts.get('cancelled', 0)}, running={counts.get('running', 0)}, "
             f"queued={counts.get('queued', 0)})"
         ),
-        "",
     ]
+
+    budgets = status_obj.get("budgets")
+    if _has_budget_limit(budgets):
+        assert isinstance(budgets, dict)
+        b_runtime = int(budgets.get("max_runtime") or 0)
+        b_tokens = int(budgets.get("max_tokens") or 0)
+        b_comp = int(budgets.get("max_compactions") or 0)
+        b_action = str(budgets.get("action") or "pause")
+        lines.append(
+            f"- **Budgets**: runtime={f'{b_runtime}s' if b_runtime > 0 else 'off'}, "
+            f"tokens={f'{b_tokens:,}' if b_tokens > 0 else 'off'}, "
+            f"compactions={b_comp if b_comp > 0 else 'off'}, "
+            f"action=`{b_action}`"
+        )
+
+    usage = status_obj.get("budget_usage")
+    if isinstance(usage, dict):
+        el = usage.get("elapsed_s")
+        el_str = f"{el:.1f}s" if isinstance(el, (int, float)) else "n/a"
+        lines.append(
+            f"- **Budget Usage**: elapsed={el_str}, "
+            f"active_tokens={_nonneg_int(usage.get('total_tokens')):,} "
+            f"(cache_read={_nonneg_int(usage.get('cache_read_tokens')):,}), "
+            f"compactions={_nonneg_int(usage.get('compactions'))}"
+        )
+
+    lines.append("")
+
+    warnings = status_obj.get("budget_warnings")
+    if isinstance(warnings, list) and warnings:
+        lines.append("### Budget Warnings")
+        for w in warnings:
+            if isinstance(w, dict):
+                metric = str(w.get("metric") or "budget")
+                act = str(w.get("action") or "")
+                msg = str(w.get("message") or f"limit={w.get('limit')} observed={w.get('observed')}")
+                act_tag = f" (`{act}`)" if act else ""
+                lines.append(f"- `{metric}`{act_tag}: {msg}")
+            else:
+                lines.append(f"- {w}")
+        lines.append("")
 
     steps = list(status_obj.get("steps") or [])
     steps_by_layer: dict[int, list[dict[str, Any]]] = {}
@@ -1992,10 +2529,18 @@ def cancel_chain_tasks(
             failed.append({"step_id": rec_step.get("id"), "task_id": tid, "phase": "running", "exit_code": rc})
 
     ts = now_iso()
-    record["cancelled_at"] = ts
-    record["cancel_reason"] = eff_reason
-    record["updated_at"] = ts
-    save_chain_record(record)
+    lock_path = _chain_lock_path(chain_id)
+    got_lock = acquire_file_lock(lock_path, stale_seconds=30.0, wait_seconds=10.0, poll=0.05)
+    try:
+        latest = load_chain_record(chain_id) if got_lock else None
+        target_rec = latest if isinstance(latest, dict) else record
+        target_rec["cancelled_at"] = ts
+        target_rec["cancel_reason"] = eff_reason
+        target_rec["updated_at"] = ts
+        save_chain_record(target_rec)
+    finally:
+        if got_lock:
+            _release_lock_if_owned(lock_path)
 
     ok = len(failed) == 0
     return {

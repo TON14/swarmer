@@ -28,6 +28,7 @@ from swarmer_common import (
     read_invariants,
     read_json,
     resolve_archive_policy,
+    resolve_budget_policy,
     resolve_model_defaults,
     tasks_dir,
 )
@@ -173,6 +174,17 @@ def _build_bootstrap_markdown(digest: dict[str, Any], limit: int) -> str:
             f"Auto-archive: `{cfg['auto_archive']}` (keep_last={cfg['auto_archive_keep_last']})"
         ),
     ]
+    b_parts: list[str] = []
+    if int(cfg.get("default_max_runtime") or 0) > 0:
+        b_parts.append(f"runtime={cfg['default_max_runtime']}s")
+    if int(cfg.get("default_max_tokens") or 0) > 0:
+        b_parts.append(f"tokens={cfg['default_max_tokens']:,}")
+    if int(cfg.get("default_max_compactions") or 0) > 0:
+        b_parts.append(f"compactions={cfg['default_max_compactions']}")
+    if b_parts:
+        lines.append(
+            f"Budgets: {', '.join(b_parts)} (action=`{cfg.get('default_budget_action', 'pause')}`)"
+        )
 
     invs = digest["invariants"]
     lines.append(f"## Invariants ({len(invs)})")
@@ -328,6 +340,16 @@ def build_bootstrap_digest(
     active_cooldowns = list_active_cooldowns()
     pol = resolve_archive_policy(cfg)
     mdef = resolve_model_defaults(cfg)
+    bpol_default = {
+        "max_runtime": int(DEFAULT_USER_CONFIG["default_max_runtime"]),
+        "max_tokens": int(DEFAULT_USER_CONFIG["default_max_tokens"]),
+        "max_compactions": int(DEFAULT_USER_CONFIG["default_max_compactions"]),
+        "action": str(DEFAULT_USER_CONFIG["default_budget_action"]),
+    }
+    try:
+        bpol = resolve_budget_policy(cfg)
+    except ValueError:
+        bpol = bpol_default
     effective_config = {
         "default_model": mdef["model"],
         "default_fallback_model": mdef["fallback_model"],
@@ -336,6 +358,10 @@ def build_bootstrap_digest(
         "auto_archive": pol["auto_archive"],
         "auto_archive_on_resume": pol["auto_archive_on_resume"],
         "auto_archive_keep_last": pol["auto_archive_keep_last"],
+        "default_max_runtime": bpol["max_runtime"],
+        "default_max_tokens": bpol["max_tokens"],
+        "default_max_compactions": bpol["max_compactions"],
+        "default_budget_action": bpol["action"],
     }
 
     if offline:
@@ -946,6 +972,7 @@ def compute_stats(
     total_output_tokens = 0
     total_compactions = 0
     max_peak_context_tokens = 0
+    budget_warnings_count = 0
 
     for tdir in sorted(tasks_dir().iterdir(), key=lambda p: p.name):
         if not tdir.is_dir():
@@ -994,6 +1021,12 @@ def compute_stats(
             counts["queued"] += 1
         else:
             counts["running"] += 1
+
+        bw = meta.get("budget_warnings")
+        if (not isinstance(bw, list) or not bw) and isinstance(rec, dict):
+            bw = rec.get("budget_warnings")
+        if isinstance(bw, list):
+            budget_warnings_count += len(bw)
 
         if rec is not None:
             dur = _extract_duration_seconds(meta, rec)
@@ -1053,6 +1086,7 @@ def compute_stats(
         "total_output_tokens": total_output_tokens,
         "total_compactions": total_compactions,
         "max_peak_context_tokens": max_peak_context_tokens,
+        "budget_warnings_count": budget_warnings_count,
         "worktree_hygiene": {
             "uncleaned_count": hygiene["uncleaned_count"],
             "uncleaned_mb": hygiene["uncleaned_mb"],

@@ -4,16 +4,16 @@ description: >-
   Mega-Coordinator mode: keep this conversation clean and thin as your single
   human-facing control plane while delegating coding, research, and parallel
   multi-file work to fresh Gemini Helium (XHigh) subagents and isolated Swarm
-  sessions with SHA-bound verification, task chains / DAG pipelines, stall
-  watchdogs, cancel, safe merge, multi-wait, live workspace pulse, 429 recovery,
-  worktree hygiene, remote target sync/pull parity, bootstrap, init, doctor, and
-  stats.
+  sessions with SHA-bound verification, task chains / DAG pipelines, chain
+  templates, budget guardrails, stall watchdogs, cancel, safe merge, multi-wait,
+  live workspace pulse, 429 recovery, worktree hygiene, remote target sync/pull
+  parity, bootstrap, init, doctor, and stats.
   Activate when the user invokes /swarmer or asks to work in Mega-Coordinator /
   Swarmer mode. NEVER activate inside a spawned child session whose prompt
   contains SWARMER_TASK_ID.
 ---
 
-# Swarmer — Mega-Coordinator Playbook (`v1.4.0`)
+# Swarmer — Mega-Coordinator Playbook (`v1.5.0`)
 
 You are operating as a **Mega-Coordinator**: the user chats comfortably in this
 single continuous session, while actual technical work executes in **fresh,
@@ -160,6 +160,14 @@ Key flags:
   `conversation://<id>` links still work; failed/blocked sessions stay visible
   unless `all` is configured). Pass `--keep-open` to pin a specific session in
   the sidebar.
+- `--max-runtime <sec>` / `--max-tokens <n>` / `--max-compactions <n>` / `--budget-action warn|pause|cancel`:
+  enforces budget guardrails on the task (also accepted on `wait` as overrides
+  and on `chain run` for cumulative chain limits). Triggers when `limit > 0` and
+  observed `>= limit`; active tokens count input + output **excluding**
+  `cache_read_tokens`. Precedence:
+  **`CLI > .swarmer.json > user config > default`** (`default_max_runtime`,
+  `default_max_tokens`, `default_max_compactions`, `default_budget_action`;
+  passing `0` via CLI explicitly disables a configured default limit).
 - `--depends-on <id1,id2>` / `--auto-merge-deps` / `--merge-strategy default|ff-only|squash` / `--on-dep-failure cancel|run`:
   queues a **deferred launch** until all upstream tasks finish — no worktree,
   no `base_sha`, no `pulse.md`, and no `ConversationService` RPC are created
@@ -173,22 +181,51 @@ Key flags:
   `task_id`. On exit `8` (429 cooldown), it waits once for cooldown expiry
   (cancel-aware) and retries.
 
-### Step D: Task Chains & DAG Pipelines (`v1.4.0`)
+### Step D: Task Chains, Templates & Budget Guardrails (`v1.5.0`)
 
-Use `chain` for multi-step pipelines with parallel fan-out/fan-in layers:
+Use `template` to inspect or render reusable DAG specs, and `chain` for
+multi-step pipelines with parallel fan-out/fan-in layers:
 
 ```bash
+python3 "<SWARMER_CLI>" template list
+python3 "<SWARMER_CLI>" template show fanout-integrate
+python3 "<SWARMER_CLI>" template render fanout-integrate --var goal="Ship v2" --var tracks="api,ui,docs" --output /tmp/pipeline.json
 python3 "<SWARMER_CLI>" chain run pipeline.json --dry-run
-python3 "<SWARMER_CLI>" chain run pipeline.json --auto-merge --merge-strategy ff-only --on-dep-failure cancel --wait
+python3 "<SWARMER_CLI>" chain run --template fanout-integrate --var goal="Ship v2" --var tracks="api,ui,docs" --auto-merge --merge-strategy ff-only --on-dep-failure cancel --max-tokens 200000 --budget-action pause --wait
 python3 "<SWARMER_CLI>" chain status <chain_id>
 python3 "<SWARMER_CLI>" chain list
 python3 "<SWARMER_CLI>" chain wait <chain_id>
 python3 "<SWARMER_CLI>" chain cancel <chain_id> --reason "Superseded"
 ```
 
+- **Chain templates:** Built-ins are `research-implement`, `plan-build-verify`,
+  `fanout-integrate`, and `audit-fix-reaudit`. Discovery precedence is
+  **`project (.swarmer/templates/<name>.json) > user (<state_dir>/templates/<name>.json) > builtin`**
+  (malformed custom JSON is skipped with warnings in `list` and rejected on
+  `show`/`render`). Custom templates support `foreach_param` CSV fan-out steps,
+  `"@foreach:<param>"` dependencies, and safe `{{param}}` substitution
+  (`{{item}}` / `{{item_slug}}` inside `foreach_param` steps; literal `{braces}`
+  pass through untouched — never `str.format()`, `eval`, or shell expansion).
+- **`chain run --template <name> --var k=v`:** `--template` is mutually
+  exclusive with positional `spec_path` (both or neither -> exit `2`), and
+  `--var` requires `--template` (exit `2`). `--output` on `template render`
+  writes atomically while printing JSON to stdout.
 - `chain run` validates the full DAG up front (Kahn's topo sort, cycle and
   unknown-dep detection, parallel layer computation, external `task_id` refs,
   `-` stdin), launches Layer 0 immediately, and queues dependent steps.
+- **Budget guardrails (task & chain):** Set `--max-runtime`, `--max-tokens`,
+  `--max-compactions`, and `--budget-action warn|pause|cancel` (defaults via
+  `.swarmer.json` `"budgets"` / `default_max_*` / `default_budget_action` or
+  `config set`). Triggers when `limit > 0` and observed `>= limit` using active
+  tokens (input + output, excluding `cache_read_tokens`); `0` via CLI disables a
+  configured default. Precedence is
+  **`CLI > spec.budgets > .swarmer.json > user config > default`** (per-step
+  `budgets` override chain defaults for that step). Runtime checks are skipped
+  while a task is queued. On breach: `warn` deduplicates and logs warnings while
+  continuing; `pause` stops non-destructively (exit `4`, no `STOPPED.json`, no
+  archive RPC, and blocks queued downstream launches with zero RPC); `cancel`
+  preserves transcripts, cancels queued steps first then running steps, writes
+  `STOPPED.json` (`error_class="budget_limit"`), and exits `4`.
 - `chain wait` tracks `queued -> launched -> done/stopped` transitions (also
   detecting a dead `watcher_pid` as `chain_runner_exited`, exit `4`).
 - `chain cancel` cancels `queued` steps first (without calling RPC) and then
@@ -239,6 +276,13 @@ When `spawn` or `wait` finishes:
     not archived, no `STOPPED.json`). Give the user the clickable
     `conversation://<id>` link to inspect/approve, or explicitly run
     `swarmer.py cancel <task_id>` if it should be aborted.
+  - `budget_limit`: a task or chain hit `--max-runtime`, `--max-tokens`
+    (active tokens excluding `cache_read_tokens`), or `--max-compactions`.
+    Under `pause`, the session stays intact (no `STOPPED.json`, no archive RPC;
+    queued downstream steps are blocked with zero RPC). Under `cancel`,
+    transcripts are preserved and `STOPPED.json` records
+    `error_class="budget_limit"`. Adjust limits (e.g. `0` to disable) before
+    resuming or retrying.
   - `quota_429`: Swarmer recorded a shared model cooldown automatically. Offer
     to resume cleanly with `--fallback-model neon-xhigh` or wait for expiry.
   - `permission_wait`: Give the user the clickable session link so they can
@@ -272,8 +316,12 @@ When `spawn` or `wait` finishes:
 
 - **Live dashboard, cooldowns, worktree hygiene & targets:**
   `python3 "<SWARMER_CLI>" status` (includes `worktree_hygiene` and `queued` tasks without RPC; add `--all-targets` to probe remote SSH targets)
+- **Chain templates:**
+  `python3 "<SWARMER_CLI>" template list [--cwd ...]` /
+  `template show <name> [--cwd ...]` /
+  `template render <name> [--var k=v ...] [--output path] [--cwd ...]`
 - **Task chains & DAG pipelines:**
-  `python3 "<SWARMER_CLI>" chain run <spec.json> [--auto-merge] [--merge-strategy default|ff-only|squash] [--on-dep-failure cancel|run] [--dry-run] [--wait]` /
+  `python3 "<SWARMER_CLI>" chain run [spec.json | --template <name> --var k=v ...] [--auto-merge] [--merge-strategy default|ff-only|squash] [--on-dep-failure cancel|run] [--max-runtime <sec>] [--max-tokens <n>] [--max-compactions <n>] [--budget-action warn|pause|cancel] [--dry-run] [--wait]` /
   `chain status <chain_id>` / `chain list` / `chain wait <chain_id>` / `chain cancel <chain_id>`
 - **Bootstrap digest after `/compact` or resuming an older chat:**
   `python3 "<SWARMER_CLI>" bootstrap [--json] [--limit 5] [--cwd ...] [--project-id ...]`
@@ -321,12 +369,16 @@ When `spawn` or `wait` finishes:
   `python3 "<SWARMER_CLI>" inspect <task_id>`
   - For unfinished remote `--target` tasks, polls `poll_remote_task` live and surfaces `running`, `done`, and `log_tail` (or `live.error` on SSH failure).
 - **Cooldown management:** `python3 "<SWARMER_CLI>" cooldown show` / `cooldown clear`
-- **Config management (archive hygiene, auto-bootstrap + model/verification defaults):**
+- **Config management (archive hygiene, auto-bootstrap, budgets & model/verification defaults):**
   `python3 "<SWARMER_CLI>" config show` /
   `config set auto_archive ok|all|off` /
   `config set auto_archive_keep_last 10` /
   `config set auto_archive_on_resume true|false` /
   `config set auto_bootstrap_after_compact true|false` /
+  `config set default_max_runtime 0` /
+  `config set default_max_tokens 0` /
+  `config set default_max_compactions 0` /
+  `config set default_budget_action warn|pause|cancel` /
   `config set default_model <alias-or-id>` /
   `config set default_fallback_model <alias-or-id|none>` /
   `config set default_verifier_model <alias-or-id|none>` /

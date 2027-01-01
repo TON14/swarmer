@@ -1653,6 +1653,11 @@ def finalize_remote_done(
         "completed_at": remote_done.get("completed_at") or now_iso(),
         "attestation": attestation,
     }
+    budget_warnings = meta.get("budget_warnings")
+    if isinstance(budget_warnings, list) and budget_warnings:
+        done_payload["budget_warnings"] = list(budget_warnings)
+    if isinstance(meta.get("budgets"), dict):
+        done_payload["budgets"] = dict(meta["budgets"])
 
     pulled_result: dict[str, Any] | None = None
     configured_artifacts = list(target_cfg.get("pull_artifacts") or [])
@@ -1703,6 +1708,24 @@ def finalize_remote_done(
             )
         if not (pulled_result.get("pulled") or pulled_result.get("skipped") or pulled_result.get("errors")):
             report_parts.append("(none)\n")
+
+    if isinstance(budget_warnings, list) and budget_warnings:
+        report_parts.append("\n### Budget Warnings\n")
+        for warn in budget_warnings:
+            if isinstance(warn, dict):
+                msg = str(warn.get("message") or "").strip()
+                if not msg:
+                    metric = str(warn.get("metric") or "budget")
+                    action = str(warn.get("action") or "warn")
+                    limit = warn.get("limit")
+                    observed = warn.get("observed")
+                    msg = f"{metric} breached ({observed} >= {limit}, action={action})"
+                scope = str(warn.get("scope") or "task")
+                at = str(warn.get("at") or "").strip()
+                suffix = f" ({at})" if at else ""
+                report_parts.append(f"- [{scope}] {msg}{suffix}\n")
+            else:
+                report_parts.append(f"- {warn}\n")
 
     return done_payload, "".join(report_parts)
 

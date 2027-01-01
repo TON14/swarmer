@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Swarmer CLI v1.4 — Mega-Coordinator orchestrator for Google Antigravity.
+"""Swarmer CLI v1.5 — Mega-Coordinator orchestrator for Google Antigravity.
 
 Features:
 - Fresh isolated Antigravity sessions (Swarm or single-agent) on exact models
@@ -7,9 +7,9 @@ Features:
   hooks, local & remote resource pre-flight, custom pulse_cmd, complete_gate_cmd)
 - Verifiable SHA-bound completion attestation (base_sha..head_sha, dirty-tree &
   read-only mutation guards, cross-verify worker model verification)
-- Failure taxonomy (`quota_429`, `enospc`, `timeout`, `permission_wait`, ...),
-  shared model 429 cooldowns + `--fallback-model`, child compaction telemetry,
-  and first-class `resume [--reuse-worktree]`
+- Failure taxonomy (`quota_429`, `enospc`, `timeout`, `permission_wait`,
+  `budget_limit`, ...), shared model 429 cooldowns + `--fallback-model`, child
+  compaction telemetry, and first-class `resume [--reuse-worktree]`
 - Non-evictable pinned invariants (`memory pin`) + rolling `memory.md` +
   freshness-stamped `pulse.md` injected at spawn
 - Stall watchdog, safe `cancel`, safe `merge`, multi-task `wait`, configurable
@@ -19,8 +19,8 @@ Features:
   `status --all-targets`, `--compute-target`, `--target`)
 - Operational DX: `bootstrap` post-`/compact` digest, `init` auto-config,
   `doctor` health checks, `stats` telemetry, and worktree hygiene warnings
-- Task chains & DAG pipelines: `spawn --depends-on` deferred launch with
-  auto-merge and upstream context injection, plus `chain run|status|list|wait|cancel`
+- Task chains, reusable DAG templates (`template list|show|render`,
+  `chain run --template`), and task/chain budget guardrails
 """
 
 from __future__ import annotations
@@ -50,6 +50,7 @@ from swarmer_chain import (  # noqa: E402
     build_chain_status,
     cancel_chain_tasks,
     chains_dir,
+    compute_chain_usage,
     execute_chain_run,
     format_chain_wait_report,
     format_queued_state,
@@ -60,6 +61,7 @@ from swarmer_chain import (  # noqa: E402
     parse_depends_on,
     queue_dependent_task,
     run_chain_watcher,
+    update_chain_budget_warnings,
     validate_chain_spec,
     validate_dependencies,
 )
@@ -72,6 +74,8 @@ from swarmer_common import (  # noqa: E402
     MODEL_ALIASES,
     SCHEMA_VERSION,
     VALID_AUTO_ARCHIVE_MODES,
+    VALID_BUDGET_ACTIONS,
+    append_budget_warnings,
     append_memory_entry,
     atomic_write_json,
     atomic_write_text,
@@ -79,7 +83,9 @@ from swarmer_common import (  # noqa: E402
     classify_failure,
     clear_model_cooldown,
     collect_total_tokens,
+    collect_total_tokens_cached,
     conversation_rpc,
+    evaluate_budget,
     get_active_cooldown,
     invariants_path,
     list_active_cooldowns,
@@ -87,6 +93,9 @@ from swarmer_common import (  # noqa: E402
     load_project_config,
     load_user_config,
     memory_path,
+    normalize_budget_action,
+    normalize_budget_int,
+    normalize_budgets_override,
     now_iso,
     pin_invariant,
     plugin_root,
@@ -97,6 +106,7 @@ from swarmer_common import (  # noqa: E402
     register_coordinator_session,
     resolve_archive_policy,
     resolve_auto_bootstrap_policy,
+    resolve_budget_policy,
     resolve_model,
     resolve_model_defaults,
     save_user_config,
@@ -106,6 +116,12 @@ from swarmer_common import (  # noqa: E402
     tasks_dir,
     unpin_invariant,
     user_config_path,
+)
+from swarmer_templates import (  # noqa: E402
+    list_templates,
+    parse_var_assignments,
+    render_template,
+    show_template,
 )
 from swarmer_git import (  # noqa: E402
     check_local_preflight,
@@ -500,7 +516,217 @@ _PRESERVED_CHAIN_META_KEYS = (
     "queued_at",
     "watcher_pid",
     "merged_dependencies",
+    "budgets",
+    "budget_warnings",
 )
+
+_TERMINAL_STOPPED_CLASSES = frozenset({"cancelled", "budget_limit"})
+
+
+def _has_budget_limit(budgets: dict[str, Any] | None) -> bool:
+    if not isinstance(budgets, dict):
+        return False
+    for key in ("max_runtime", "max_tokens", "max_compactions"):
+        val = budgets.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return True
+    return False
+
+
+def _build_cli_budget_override(
+    *,
+    max_runtime: int | None = None,
+    max_tokens: int | None = None,
+    max_compactions: int | None = None,
+    budget_action: str | None = None,
+) -> dict[str, Any] | None:
+    raw: dict[str, Any] = {}
+    if max_runtime is not None:
+        raw["max_runtime"] = normalize_budget_int(max_runtime, field_name="max_runtime")
+    if max_tokens is not None:
+        raw["max_tokens"] = normalize_budget_int(max_tokens, field_name="max_tokens")
+    if max_compactions is not None:
+        raw["max_compactions"] = normalize_budget_int(max_compactions, field_name="max_compactions")
+    if budget_action is not None:
+        raw["action"] = normalize_budget_action(budget_action)
+    return raw or None
+
+
+def _resolve_task_budgets_for_wait(
+    meta: dict[str, Any],
+    budget_overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    workspace_root = Path(meta.get("cwd") or os.getcwd()).resolve()
+    try:
+        project_cfg, _ = load_project_config(workspace_root)
+    except RuntimeError:
+        project_cfg = {}
+    base = resolve_budget_policy(project_cfg)
+    raw_task_budgets = meta.get("budgets")
+    if isinstance(raw_task_budgets, dict):
+        base = normalize_budgets_override(raw_task_budgets, base=base)
+    if budget_overrides:
+        base = normalize_budgets_override(budget_overrides, base=base)
+    return base
+
+
+def _compute_task_elapsed_s(meta: dict[str, Any]) -> float | None:
+    if is_task_queued(meta):
+        return None
+    start_ts = _parse_iso_ts(meta.get("launched_at"))
+    if start_ts <= 0.0:
+        raw_created_ts = meta.get("created_ts")
+        if isinstance(raw_created_ts, (int, float)) and not isinstance(raw_created_ts, bool):
+            start_ts = float(raw_created_ts)
+    if start_ts <= 0.0:
+        start_ts = _parse_iso_ts(meta.get("created_at"))
+    if start_ts <= 0.0:
+        return None
+    return max(0.0, time.time() - start_ts)
+
+
+def _merge_budget_warnings(existing: Any, incoming: Any) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for src in (existing, incoming):
+        if not isinstance(src, list):
+            continue
+        for item in src:
+            if not isinstance(item, dict):
+                continue
+            key = (str(item.get("scope") or "task"), str(item.get("metric") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(dict(item))
+    return merged
+
+
+def _persist_task_budget_warnings(
+    tdir: Path,
+    eval_res: dict[str, Any],
+    *,
+    scope: str = "task",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    meta_path = tdir / "meta.json"
+    latest_meta = read_json(meta_path) or {}
+    existing = latest_meta.get("budget_warnings")
+    updated, newly = append_budget_warnings(existing if isinstance(existing, list) else [], eval_res, scope=scope)
+    if newly or not isinstance(latest_meta.get("budget_warnings"), list):
+        latest_meta["budget_warnings"] = updated
+        if latest_meta.get("task_id"):
+            atomic_write_json(meta_path, latest_meta)
+    return updated, newly
+
+
+def _format_budget_report_lines(warnings: Any) -> list[str]:
+    if not isinstance(warnings, list) or not warnings:
+        return []
+    lines = ["", "### Budget Warnings"]
+    for warn in warnings:
+        if isinstance(warn, dict):
+            msg = str(warn.get("message") or "").strip()
+            if not msg:
+                metric = str(warn.get("metric") or "budget")
+                action = str(warn.get("action") or "warn")
+                limit = warn.get("limit")
+                observed = warn.get("observed")
+                msg = f"{metric} breached ({observed} >= {limit}, action={action})"
+            scope = str(warn.get("scope") or "task")
+            at = str(warn.get("at") or "").strip()
+            suffix = f" ({at})" if at else ""
+            lines.append(f"- [{scope}] {msg}{suffix}")
+        else:
+            lines.append(f"- {warn}")
+    return lines
+
+
+def _extract_remote_telemetry(polled: dict[str, Any]) -> tuple[int, int, int]:
+    """Extract (active_tokens, compactions, cache_read_tokens) from a remote poll dict."""
+    src: dict[str, Any] = polled
+    for key in ("telemetry", "tokens"):
+        nested = polled.get(key)
+        if isinstance(nested, dict):
+            src = nested
+            break
+
+    def _int_val(*keys: str) -> int:
+        for k in keys:
+            v = src.get(k)
+            if isinstance(v, bool) or v is None:
+                continue
+            if isinstance(v, int):
+                return max(0, v)
+            if isinstance(v, float):
+                return max(0, int(v))
+        return 0
+
+    inp = _int_val("total_input_tokens", "input_tokens")
+    out = _int_val("total_output_tokens", "output_tokens")
+    if inp > 0 or out > 0:
+        active_tokens = inp + out
+    else:
+        active_tokens = _int_val("total_tokens", "active_tokens")
+    compactions = _int_val("total_compactions", "compactions", "compaction_count")
+    cache_read = _int_val("total_cache_read_tokens", "cache_read_tokens")
+    return active_tokens, compactions, cache_read
+
+
+def _format_budget_limit_msg(
+    meta: dict[str, Any],
+    eval_res: dict[str, Any],
+    *,
+    action: str,
+    stopped: bool,
+    reason: str,
+    snap: dict[str, Any] | None = None,
+    cancel_error: str = "",
+) -> str:
+    task_id = str(meta.get("task_id") or "")
+    title = str(meta.get("title") or task_id)
+    cid = str(meta.get("conversation_id") or "").strip()
+    exec_target = str(meta.get("execution_target") or "local")
+    link = (
+        f"[[Swarmer] {title}](conversation://{cid})"
+        if exec_target == "local" and cid
+        else None
+    )
+    verb = "Paused" if action == "pause" else "Cancelled"
+    lines = [
+        f"## Task Budget Limit {verb}: {title} (`{task_id}`)",
+        f"- **Status**: `{'stopped' if stopped else 'paused'}` | **Error Class**: `budget_limit` | **Reason**: `{reason}`",
+    ]
+    if link:
+        lines.append(f"- **Session**: {link}")
+    elif exec_target != "local":
+        lines.append(f"- **Target**: `{exec_target}`")
+    if snap:
+        lines.append(
+            f"- **Coordinator**: `{snap.get('coord_state', 'UNKNOWN')}` | "
+            f"**Workers**: {snap.get('running_workers_count', 0)}/{len(snap.get('workers') or [])}"
+        )
+    if action == "pause":
+        lines.append(
+            "- **Action**: Session is still running (NOT cancelled or archived; no STOPPED.json written)."
+        )
+    else:
+        lines.append(
+            "- **Action**: Task cancelled due to budget limit (transcripts preserved)."
+        )
+    if cancel_error:
+        lines.append(f"- **Cancel Error**: `{cancel_error}`")
+    payload = {
+        "error_class": "budget_limit",
+        "reason": reason,
+        "task_id": task_id,
+        "action": action,
+        "paused": action == "pause",
+        "stopped": stopped,
+        "link": f"conversation://{cid}" if (exec_target == "local" and cid) else None,
+        "budget_status": eval_res,
+    }
+    lines.extend(["", "```json", json.dumps(payload, indent=2, ensure_ascii=False), "```"])
+    return "\n".join(lines)
 
 
 def _check_recursion_guard(allow_nested: bool = False) -> bool:
@@ -571,6 +797,10 @@ def _execute_spawn(
     existing_task_id: str | None = None,
     extra_meta: dict[str, Any] | None = None,
     parent_coordinator_id_override: str | None = None,
+    cli_max_runtime: int | None = None,
+    cli_max_tokens: int | None = None,
+    cli_max_compactions: int | None = None,
+    cli_budget_action: str | None = None,
 ) -> int:
     # 1. Hard recursion guard
     current_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
@@ -594,7 +824,43 @@ def _execute_spawn(
     except Exception:  # noqa: BLE001
         pass
 
-    # 2. Resolve model/verification defaults + check shared 429 cooldown
+    # 2. Resolve model/verification + budget defaults + check shared 429 cooldown
+    try:
+        effective_budgets = resolve_budget_policy(cfg)
+        existing_meta_pre = (
+            read_json(tasks_dir() / existing_task_id / "meta.json")
+            if existing_task_id
+            else None
+        )
+        if isinstance(existing_meta_pre, dict) and isinstance(existing_meta_pre.get("budgets"), dict):
+            effective_budgets = normalize_budgets_override(
+                existing_meta_pre["budgets"], base=effective_budgets
+            )
+        if isinstance(extra_meta, dict) and isinstance(extra_meta.get("budgets"), dict):
+            effective_budgets = normalize_budgets_override(
+                extra_meta["budgets"], base=effective_budgets
+            )
+        cli_budget_override = _build_cli_budget_override(
+            max_runtime=cli_max_runtime,
+            max_tokens=cli_max_tokens,
+            max_compactions=cli_max_compactions,
+            budget_action=cli_budget_action,
+        )
+        if cli_budget_override:
+            effective_budgets = normalize_budgets_override(
+                cli_budget_override, base=effective_budgets
+            )
+    except ValueError as exc:
+        print(
+            json.dumps(
+                {"error": "invalid_budgets", "message": str(exc)},
+                indent=2,
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
     model_defaults = resolve_model_defaults(
         cfg,
         cli_model=raw_model,
@@ -909,6 +1175,9 @@ def _execute_spawn(
             "pulse_path": str(pulse_path),
         }
         _apply_chain_meta(meta, existing_meta, extra_meta)
+        meta["budgets"] = effective_budgets
+        if not isinstance(meta.get("budget_warnings"), list):
+            meta["budget_warnings"] = []
         atomic_write_json(tdir / "meta.json", meta)
         result = {
             "status": "spawned_remote",
@@ -920,6 +1189,7 @@ def _execute_spawn(
             "access": access,
             "model": rinfo["remote_model"],
             "fallback_from": fallback_from or None,
+            "budgets": effective_budgets,
             "pulse_path": str(pulse_path),
             "drifted_files": (remote_probe or {}).get("drifted_files") or [],
             "wait_command": f'python3 "{script_path}" wait {task_id}',
@@ -998,6 +1268,9 @@ def _execute_spawn(
         "pulse_path": str(pulse_path),
     }
     _apply_chain_meta(meta, existing_meta, extra_meta)
+    meta["budgets"] = effective_budgets
+    if not isinstance(meta.get("budget_warnings"), list):
+        meta["budget_warnings"] = []
     atomic_write_json(tdir / "meta.json", meta)
     atomic_write_json(by_conv_dir() / f"{cid}.json", {"task_id": task_id, "task_dir": str(tdir)})
 
@@ -1013,6 +1286,7 @@ def _execute_spawn(
         "verifier_model": verifier_model if mode == "swarm" else None,
         "cross_verify": effective_cross_verify,
         "auto_archive": archive_policy["auto_archive"],
+        "budgets": effective_budgets,
         "git_repo_root": str(git_repo_root) if git_repo_root else None,
         "base_sha": base_sha or None,
         "worktree_path": str(wt_path) if wt_path else None,
@@ -1052,6 +1326,25 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             print(json.dumps(val, indent=2, ensure_ascii=False), file=sys.stderr)
             return int(val.get("exit_code", 2))
         repo_root = Path(args.cwd or os.getcwd()).resolve()
+        cfg, _ = load_project_config(repo_root)
+        try:
+            queued_budgets = resolve_budget_policy(
+                cfg,
+                cli_max_runtime=args.max_runtime,
+                cli_max_tokens=args.max_tokens,
+                cli_max_compactions=args.max_compactions,
+                cli_budget_action=args.budget_action,
+            )
+        except ValueError as exc:
+            print(
+                json.dumps(
+                    {"error": "invalid_budgets", "message": str(exc)},
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 2
         proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
         pkey = project_key(proj_id, str(repo_root))
         _maybe_register_coordinator(pkey, str(repo_root), proj_id)
@@ -1077,6 +1370,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             "project_id": proj_id or None,
             "cwd": str(repo_root),
             "parent_coordinator_id": current_cid,
+            "budgets": queued_budgets,
         }
         res = queue_dependent_task(
             task_id=task_id,
@@ -1087,6 +1381,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             merge_strategy=args.merge_strategy,
             on_dep_failure=args.on_dep_failure,
             spawn_spec=spawn_spec,
+            budgets=queued_budgets,
             start_watcher=True,
             script_path=Path(__file__).resolve(),
         )
@@ -1113,6 +1408,10 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         allow_nested=bool(args.allow_nested),
         project_id_override=args.project_id,
         cwd_override=args.cwd,
+        cli_max_runtime=args.max_runtime,
+        cli_max_tokens=args.max_tokens,
+        cli_max_compactions=args.max_compactions,
+        cli_budget_action=args.budget_action,
     )
 
 
@@ -1410,6 +1709,13 @@ def cmd_complete(args: argparse.Namespace) -> int:
         "gate_duration_s": gate_result["duration_s"],
     }
 
+    latest_meta_pre = read_json(tdir / "meta.json")
+    if isinstance(latest_meta_pre, dict):
+        merged_bw = _merge_budget_warnings(meta.get("budget_warnings"), latest_meta_pre.get("budget_warnings"))
+        meta = latest_meta_pre
+        if merged_bw or isinstance(latest_meta_pre.get("budget_warnings"), list):
+            meta["budget_warnings"] = merged_bw
+
     done_payload = {
         "schema_version": SCHEMA_VERSION,
         "task_id": args.task_id,
@@ -1430,6 +1736,11 @@ def cmd_complete(args: argparse.Namespace) -> int:
         "tokens": tokens,
         "attestation": attestation,
     }
+    if isinstance(meta.get("budgets"), dict):
+        done_payload["budgets"] = dict(meta["budgets"])
+    existing_budget_warnings = meta.get("budget_warnings")
+    if isinstance(existing_budget_warnings, list) and existing_budget_warnings:
+        done_payload["budget_warnings"] = list(existing_budget_warnings)
 
     report_lines = [
         f"## Task Result: {meta['title']} (`{args.task_id}`)",
@@ -1476,6 +1787,7 @@ def cmd_complete(args: argparse.Namespace) -> int:
         report_lines.extend(["", "### Decisions Recorded", args.decisions.strip()])
     if args.open_questions:
         report_lines.extend(["", "### Open Questions / Blockers", args.open_questions.strip()])
+    report_lines.extend(_format_budget_report_lines(existing_budget_warnings))
     if extra_report:
         report_lines.extend(["", "### Details", extra_report])
 
@@ -1496,6 +1808,27 @@ def cmd_complete(args: argparse.Namespace) -> int:
     atomic_write_text(tdir / "report.md", report_text)
     atomic_write_json(tdir / "DONE.json", done_payload)
 
+    latest_meta_post = read_json(tdir / "meta.json")
+    if isinstance(latest_meta_post, dict):
+        merged_post = _merge_budget_warnings(
+            existing_budget_warnings, latest_meta_post.get("budget_warnings")
+        )
+        meta = latest_meta_post
+        if merged_post or isinstance(latest_meta_post.get("budget_warnings"), list):
+            meta["budget_warnings"] = merged_post
+        if merged_post and merged_post != (existing_budget_warnings or []):
+            done_payload["budget_warnings"] = list(merged_post)
+            report_lines.extend(
+                _format_budget_report_lines(
+                    [w for w in merged_post if w not in (existing_budget_warnings or [])]
+                )
+            )
+            report_text = "\n".join(report_lines) + "\n"
+            atomic_write_text(tdir / "report.md", report_text)
+            atomic_write_json(done_path := tdir / "DONE.json", done_payload)
+            del done_path
+    if args.no_archive:
+        meta["auto_archive"] = "off"
     meta["archive_pending"] = want_archive
     atomic_write_json(tdir / "meta.json", meta)
 
@@ -1659,6 +1992,8 @@ def _poll_remote_once(
     target_cfg: dict[str, Any],
     *,
     pull_artifacts: bool = True,
+    budget_overrides: dict[str, Any] | None = None,
+    state: dict[str, Any] | None = None,
 ) -> tuple[int | None, str]:
     """Single non-blocking poll step for a remote task; mirrors DONE/STOPPED locally."""
     task_id = meta["task_id"]
@@ -1678,12 +2013,12 @@ def _poll_remote_once(
         polled = poll_remote_task(meta, target_cfg)
     except Exception as exc:  # noqa: BLE001
         stopped_now = read_json(stopped_path) if stopped_path.exists() else None
-        if stopped_now and stopped_now.get("error_class") == "cancelled":
+        if stopped_now and stopped_now.get("error_class") in _TERMINAL_STOPPED_CLASSES:
             return 4, _format_remote_stopped_msg(meta, stopped_now)
         return None, f"SSH poll error: {exc}"
 
     stopped_now = read_json(stopped_path) if stopped_path.exists() else None
-    if stopped_now and stopped_now.get("error_class") == "cancelled":
+    if stopped_now and stopped_now.get("error_class") in _TERMINAL_STOPPED_CLASSES:
         return 4, _format_remote_stopped_msg(meta, stopped_now)
 
     if polled.get("done"):
@@ -1693,16 +2028,20 @@ def _poll_remote_once(
         stderr = str(rd.get("stderr") or rd.get("error") or "").strip()
 
         if rc == 0:
+            latest_meta = read_json(tdir / "meta.json") or meta
             done_payload, report_text = finalize_remote_done(
-                meta, target_cfg, rd, pull_artifacts=pull_artifacts
+                latest_meta, target_cfg, rd, pull_artifacts=pull_artifacts
             )
             stopped_after = read_json(stopped_path) if stopped_path.exists() else None
-            if stopped_after and stopped_after.get("error_class") == "cancelled":
-                return 4, _format_remote_stopped_msg(meta, stopped_after)
+            if stopped_after and stopped_after.get("error_class") in _TERMINAL_STOPPED_CLASSES:
+                return 4, _format_remote_stopped_msg(latest_meta, stopped_after)
             atomic_write_text(tdir / "report.md", report_text)
             atomic_write_json(done_path, done_payload)
             return 0, report_text.strip()
 
+        stopped_after = read_json(stopped_path) if stopped_path.exists() else None
+        if stopped_after and stopped_after.get("error_class") in _TERMINAL_STOPPED_CLASSES:
+            return 4, _format_remote_stopped_msg(meta, stopped_after)
         err_class, retry_s = classify_failure("ERROR", stderr, summary)
         if err_class == "quota_429" and retry_s:
             record_model_cooldown(meta.get("model", ""), retry_s, reason="quota_429", task_id=task_id)
@@ -1725,6 +2064,9 @@ def _poll_remote_once(
         return 4, msg
 
     if not polled.get("running"):
+        stopped_after = read_json(stopped_path) if stopped_path.exists() else None
+        if stopped_after and stopped_after.get("error_class") in _TERMINAL_STOPPED_CLASSES:
+            return 4, _format_remote_stopped_msg(meta, stopped_after)
         tail = str(polled.get("log_tail") or "")
         err_class, retry_s = classify_failure("ERROR", tail, "")
         if err_class == "quota_429" and retry_s:
@@ -1745,6 +2087,79 @@ def _poll_remote_once(
             f"- **Status**: `needs_attention` (`{err_class}`, remote process exited without result) | **Target**: `{target_name}`\n"
             f"- **Remote Log Tail**:\n```\n{tail[:1000]}\n```",
         )
+
+    latest_meta = read_json(tdir / "meta.json") or meta
+    try:
+        budgets = _resolve_task_budgets_for_wait(latest_meta, budget_overrides=budget_overrides)
+    except ValueError as exc:
+        return (
+            2,
+            json.dumps(
+                {"error": "invalid_budgets", "task_id": task_id, "message": str(exc)},
+                indent=2,
+                ensure_ascii=False,
+            ),
+        )
+    if _has_budget_limit(budgets):
+        elapsed_s = _compute_task_elapsed_s(latest_meta)
+        rem_tokens, rem_compactions, rem_cache = (0, 0, 0)
+        if budgets["max_tokens"] > 0 or budgets["max_compactions"] > 0:
+            rem_tokens, rem_compactions, rem_cache = _extract_remote_telemetry(polled)
+        eval_res = evaluate_budget(
+            budgets,
+            elapsed_s,
+            rem_tokens,
+            rem_compactions,
+            cache_read_tokens=rem_cache,
+        )
+        if eval_res["exceeded"]:
+            action = eval_res["action"]
+            reason = f"budget_exceeded:{','.join(eval_res['breached_metrics'])}"
+            _, newly = _persist_task_budget_warnings(tdir, eval_res, scope="task")
+            refreshed = read_json(tdir / "meta.json") or latest_meta
+            if state is not None:
+                state["meta"] = refreshed
+            if action == "warn":
+                for w in newly:
+                    print(f"[Swarmer Budget Warning] {task_id}: {w['message']}", file=sys.stderr)
+            elif action == "pause":
+                return (
+                    4,
+                    _format_budget_limit_msg(
+                        refreshed,
+                        eval_res,
+                        action="pause",
+                        stopped=False,
+                        reason=reason,
+                    ),
+                )
+            elif action == "cancel":
+                crc, cpayload = _cancel_task_impl(
+                    task_id,
+                    reason=reason,
+                    error_class="budget_limit",
+                    extra_stopped={"reason": reason, "budget_status": eval_res},
+                )
+                if crc == 7 and done_path.exists():
+                    rep = tdir / "report.md"
+                    text = (
+                        rep.read_text(encoding="utf-8").strip()
+                        if rep.exists()
+                        else done_path.read_text(encoding="utf-8").strip()
+                    )
+                    return 0, text
+                cancel_err = "" if crc == 0 else str(cpayload.get("error") or cpayload.get("message") or f"exit {crc}")
+                return (
+                    4,
+                    _format_budget_limit_msg(
+                        refreshed,
+                        eval_res,
+                        action="cancel",
+                        stopped=crc == 0,
+                        reason=reason,
+                        cancel_error=cancel_err,
+                    ),
+                )
 
     return None, ""
 
@@ -1861,6 +2276,8 @@ def _check_local_task_step(
     stall_timeout: float,
     no_archive: bool,
     archive_wait: float,
+    budget_overrides: dict[str, Any] | None = None,
+    pre_snap: dict[str, Any] | None = None,
 ) -> tuple[int | None, str]:
     tdir: Path = state["tdir"]
     meta: dict[str, Any] = state["meta"]
@@ -1876,18 +2293,97 @@ def _check_local_task_step(
     if not cid and stopped_path.exists():
         return 4, _format_queued_stopped_msg(meta, read_json(stopped_path) or {})
 
-    snap = live_conversation_snapshot(cid)
+    snap = pre_snap if pre_snap is not None else live_conversation_snapshot(cid)
     state["last_snap"] = snap
     existing_stopped = read_json(stopped_path) if stopped_path.exists() else None
-    if existing_stopped and existing_stopped.get("error_class") == "cancelled":
+    if existing_stopped and existing_stopped.get("error_class") in _TERMINAL_STOPPED_CLASSES:
         return 4, _format_needs_attention(meta, snap, existing_stopped)
+
+    # Task-level budget enforcement (runtime, active tokens excluding cache_read_tokens, compactions).
+    latest_meta = read_json(tdir / "meta.json") or meta
+    state["meta"] = latest_meta
+    try:
+        budgets = _resolve_task_budgets_for_wait(latest_meta, budget_overrides=budget_overrides)
+    except ValueError as exc:
+        return (
+            2,
+            json.dumps(
+                {"error": "invalid_budgets", "task_id": task_id, "message": str(exc)},
+                indent=2,
+                ensure_ascii=False,
+            ),
+        )
+    if _has_budget_limit(budgets):
+        elapsed_s = _compute_task_elapsed_s(latest_meta)
+        total_tokens = 0
+        compactions = 0
+        cache_read_tokens = 0
+        if budgets["max_tokens"] > 0 or budgets["max_compactions"] > 0:
+            token_cache = state.setdefault("token_cache", {})
+            tok = collect_total_tokens_cached(cid, snap.get("workers"), cache=token_cache)
+            total_tokens = int(tok.get("total_tokens") or 0)
+            compactions = int(tok.get("compactions") or 0)
+            cache_read_tokens = int(tok.get("cache_read_tokens") or 0)
+        eval_res = evaluate_budget(
+            budgets,
+            elapsed_s,
+            total_tokens,
+            compactions,
+            cache_read_tokens=cache_read_tokens,
+        )
+        if eval_res["exceeded"]:
+            action = eval_res["action"]
+            reason = f"budget_exceeded:{','.join(eval_res['breached_metrics'])}"
+            _, newly = _persist_task_budget_warnings(tdir, eval_res, scope="task")
+            refreshed = read_json(tdir / "meta.json") or latest_meta
+            state["meta"] = refreshed
+            if action == "warn":
+                for w in newly:
+                    print(f"[Swarmer Budget Warning] {task_id}: {w['message']}", file=sys.stderr)
+            elif action == "pause":
+                # Non-destructive pause: do NOT cancel/archive or write STOPPED.json.
+                return (
+                    4,
+                    _format_budget_limit_msg(
+                        refreshed,
+                        eval_res,
+                        action="pause",
+                        stopped=False,
+                        reason=reason,
+                        snap=snap,
+                    ),
+                )
+            elif action == "cancel":
+                crc, cpayload = _cancel_task_impl(
+                    task_id,
+                    reason=reason,
+                    error_class="budget_limit",
+                    extra_stopped={"reason": reason, "budget_status": eval_res},
+                )
+                if crc == 7 and done_path.exists():
+                    return 0, _finalize_done_local(
+                        tdir, refreshed, no_archive=no_archive, archive_wait=archive_wait
+                    )
+                cancel_err = "" if crc == 0 else str(cpayload.get("error") or cpayload.get("message") or f"exit {crc}")
+                return (
+                    4,
+                    _format_budget_limit_msg(
+                        refreshed,
+                        eval_res,
+                        action="cancel",
+                        stopped=crc == 0,
+                        reason=reason,
+                        snap=snap,
+                        cancel_error=cancel_err,
+                    ),
+                )
 
     if snap["any_running"]:
         state["all_idle_since"] = None
         if stopped_path.exists():
             stopped_path.unlink(missing_ok=True)
         if stall_timeout > 0:
-            last_activity_ts, _ = _compute_last_activity_ts(meta, snap, cid)
+            last_activity_ts, _ = _compute_last_activity_ts(state["meta"], snap, cid)
             if last_activity_ts > 0.0:
                 age_s = max(0.0, time.time() - last_activity_ts)
                 if age_s >= stall_timeout:
@@ -1898,14 +2394,14 @@ def _check_local_task_step(
                         "last_activity_age_s": round(age_s, 1),
                         "stall_timeout_s": stall_timeout,
                     }
-                    return 4, _format_needs_attention(meta, snap, stalled_info)
+                    return 4, _format_needs_attention(state["meta"], snap, stalled_info)
         return None, ""
 
     if stopped_path.exists():
         stopped = read_json(stopped_path) or {}
-        return 4, _format_needs_attention(meta, snap, stopped)
+        return 4, _format_needs_attention(state["meta"], snap, stopped)
 
-    _, latest_mtime = _compute_last_activity_ts(meta, snap, cid)
+    _, latest_mtime = _compute_last_activity_ts(state["meta"], snap, cid)
     recent_activity = (
         (time.time() - latest_mtime) < min(20.0, idle_grace) if latest_mtime else False
     )
@@ -1915,13 +2411,13 @@ def _check_local_task_step(
         state["all_idle_since"] = time.time()
     elif (time.time() - state["all_idle_since"]) >= idle_grace:
         if done_path.exists():
-            return 0, _finalize_done_local(tdir, meta, no_archive=no_archive, archive_wait=archive_wait)
+            return 0, _finalize_done_local(tdir, state["meta"], no_archive=no_archive, archive_wait=archive_wait)
         tr = summarize_transcript(cid)
         err_class, retry_s = classify_failure(
             "", "", tr.get("last_assistant_text", ""), tr.get("recent_errors")
         )
-        if err_class == "quota_429" and retry_s and meta.get("model"):
-            record_model_cooldown(meta["model"], retry_s, reason="quota_429", task_id=task_id)
+        if err_class == "quota_429" and retry_s and state["meta"].get("model"):
+            record_model_cooldown(state["meta"]["model"], retry_s, reason="quota_429", task_id=task_id)
         synth_stopped = {
             "schema_version": SCHEMA_VERSION,
             "task_id": task_id,
@@ -1932,7 +2428,7 @@ def _check_local_task_step(
             "stopped_at": now_iso(),
         }
         atomic_write_json(stopped_path, synth_stopped)
-        return 4, _format_needs_attention(meta, snap, synth_stopped)
+        return 4, _format_needs_attention(state["meta"], snap, synth_stopped)
     return None, ""
 
 
@@ -1988,6 +2484,8 @@ def _task_outcome_label(state: dict[str, Any], res: tuple[int, str] | None) -> t
         return "done", str(done.get("status") or "ok")
     if "stalled_or_permission_wait" in text:
         return "stalled", "stalled_or_permission_wait"
+    if '"error_class": "budget_limit"' in text or "Error Class**: `budget_limit`" in text:
+        return "budget_limit", "budget_limit"
     stopped = read_json(state["tdir"] / "STOPPED.json") or {}
     err_class = str(stopped.get("error_class") or "needs_attention")
     return "needs_attention", err_class
@@ -2044,13 +2542,42 @@ def cmd_wait(args: argparse.Namespace) -> int:
     timeout = float(args.timeout)
     stall_timeout = float(args.stall_timeout)
 
-    # Validate all requested tasks up front
+    try:
+        budget_overrides = _build_cli_budget_override(
+            max_runtime=args.max_runtime,
+            max_tokens=args.max_tokens,
+            max_compactions=args.max_compactions,
+            budget_action=args.budget_action,
+        )
+    except ValueError as exc:
+        print(
+            json.dumps({"error": "invalid_budgets", "message": str(exc)}, indent=2, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        return 2
+
+    # Validate all requested tasks and their budgets up front
     loaded: list[tuple[str, Path, dict[str, Any]]] = []
+    loaded_budgets: dict[str, dict[str, Any]] = {}
     for tid in task_ids:
         tdir = tasks_dir() / tid
         meta = read_json(tdir / "meta.json")
         if not meta:
             print(f"Error: unknown task_id `{tid}`", file=sys.stderr)
+            return 2
+        try:
+            loaded_budgets[tid] = _resolve_task_budgets_for_wait(
+                meta, budget_overrides=budget_overrides
+            )
+        except ValueError as exc:
+            print(
+                json.dumps(
+                    {"error": "invalid_budgets", "task_id": tid, "message": str(exc)},
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
             return 2
         loaded.append((tid, tdir, meta))
 
@@ -2067,13 +2594,14 @@ def cmd_wait(args: argparse.Namespace) -> int:
         exec_target = str(meta.get("execution_target") or "local")
         meta_cid = str(meta.get("conversation_id") or "").strip()
         queued_start = is_task_queued(meta)
-        if not queued_start and exec_target != "local":
+        single_budgets = loaded_budgets[tid]
+        if not queued_start and exec_target != "local" and not _has_budget_limit(single_budgets):
             stopped_existing = read_json(tdir / "STOPPED.json")
             if not meta_cid and stopped_existing is not None:
                 print(_format_queued_stopped_msg(meta, stopped_existing))
                 _print_coordinator_health_hint()
                 return 4
-            if stopped_existing and stopped_existing.get("error_class") == "cancelled":
+            if stopped_existing and stopped_existing.get("error_class") in _TERMINAL_STOPPED_CLASSES:
                 print(_format_remote_stopped_msg(meta, stopped_existing))
                 _print_coordinator_health_hint()
                 return 4
@@ -2092,6 +2620,17 @@ def cmd_wait(args: argparse.Namespace) -> int:
             _print_coordinator_health_hint()
             return rc
 
+        target_cfg_single = None
+        if not queued_start and exec_target != "local" and meta_cid:
+            stopped_existing = read_json(tdir / "STOPPED.json")
+            if stopped_existing and stopped_existing.get("error_class") in _TERMINAL_STOPPED_CLASSES:
+                print(_format_remote_stopped_msg(meta, stopped_existing))
+                _print_coordinator_health_hint()
+                return 4
+            workspace_root = Path(meta.get("cwd") or os.getcwd()).resolve()
+            cfg, _ = load_project_config(workspace_root)
+            target_cfg_single = get_target_config(cfg, exec_target)
+
         idle_grace = (
             float(args.idle_grace)
             if args.idle_grace is not None
@@ -2104,13 +2643,14 @@ def cmd_wait(args: argparse.Namespace) -> int:
             "cid": str(meta.get("conversation_id") or ""),
             "is_remote": exec_target != "local",
             "exec_target": exec_target,
-            "target_cfg": None,
+            "target_cfg": target_cfg_single,
             "idle_grace": idle_grace,
             "idle_grace_override": args.idle_grace,
             "all_idle_since": None,
             "last_snap": {},
             "next_poll_ts": 0.0,
             "last_error": "",
+            "token_cache": {},
         }
         t_start = time.time()
         while True:
@@ -2138,11 +2678,15 @@ def cmd_wait(args: argparse.Namespace) -> int:
                         state["meta"],
                         state["target_cfg"],
                         pull_artifacts=not bool(args.no_pull),
+                        budget_overrides=budget_overrides,
+                        state=state,
                     )
                     state["next_poll_ts"] = now + max(3.0, poll)
                     if rc is not None:
-                        print(text)
-                        _print_coordinator_health_hint()
+                        stream = sys.stderr if rc == 2 else sys.stdout
+                        print(text, file=stream)
+                        if rc != 2:
+                            _print_coordinator_health_hint()
                         return rc
                     state["last_error"] = text
             else:
@@ -2151,10 +2695,13 @@ def cmd_wait(args: argparse.Namespace) -> int:
                     stall_timeout=stall_timeout,
                     no_archive=bool(args.no_archive),
                     archive_wait=float(args.archive_wait),
+                    budget_overrides=budget_overrides,
                 )
                 if rc is not None:
-                    print(text)
-                    _print_coordinator_health_hint()
+                    stream = sys.stderr if rc == 2 else sys.stdout
+                    print(text, file=stream)
+                    if rc != 2:
+                        _print_coordinator_health_hint()
                     return rc
             if (time.time() - t_start) >= timeout:
                 if state["is_remote"]:
@@ -2200,6 +2747,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
             "last_snap": {},
             "next_poll_ts": 0.0,
             "last_error": "",
+            "token_cache": {},
         }
 
     results: dict[str, tuple[int, str]] = {}
@@ -2223,6 +2771,8 @@ def cmd_wait(args: argparse.Namespace) -> int:
                             st["meta"],
                             st["target_cfg"],
                             pull_artifacts=not bool(args.no_pull),
+                            budget_overrides=budget_overrides,
+                            state=st,
                         )
                         st["next_poll_ts"] = now + max(3.0, poll)
                         if rc is None:
@@ -2235,6 +2785,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
                             stall_timeout=stall_timeout,
                             no_archive=bool(args.no_archive),
                             archive_wait=float(args.archive_wait),
+                            budget_overrides=budget_overrides,
                         )
                         if rc is None:
                             continue
@@ -2249,6 +2800,8 @@ def cmd_wait(args: argparse.Namespace) -> int:
                         st["meta"],
                         st["target_cfg"],
                         pull_artifacts=not bool(args.no_pull),
+                        budget_overrides=budget_overrides,
+                        state=st,
                     )
                     st["next_poll_ts"] = now + max(3.0, poll)
                     if rc is None:
@@ -2261,10 +2814,14 @@ def cmd_wait(args: argparse.Namespace) -> int:
                     stall_timeout=stall_timeout,
                     no_archive=bool(args.no_archive),
                     archive_wait=float(args.archive_wait),
+                    budget_overrides=budget_overrides,
                 )
                 if rc is None:
                     continue
 
+            if rc == 2:
+                print(text, file=sys.stderr)
+                return 2
             results[tid] = (rc, text)
             if args.any:
                 print(text)
@@ -2379,6 +2936,8 @@ def _cancel_task_impl(
     reason: str = "",
     keep_open: bool = False,
     force: bool = False,
+    error_class: str = "cancelled",
+    extra_stopped: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     tdir = tasks_dir() / task_id
     meta = read_json(tdir / "meta.json")
@@ -2390,6 +2949,21 @@ def _cancel_task_impl(
         }
 
     eff_reason = (reason or "").strip() or "cancelled via swarmer.py cancel"
+    stopped_reason = "user_cancelled" if error_class == "cancelled" else eff_reason
+
+    def _build_stopped(ts: str) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "task_id": task_id,
+            "reason": stopped_reason,
+            "error_class": error_class,
+            "error": eff_reason,
+            "stopped_at": ts,
+        }
+        if extra_stopped:
+            payload.update(extra_stopped)
+        return payload
+
     exec_target = str(meta.get("execution_target") or "local")
     my_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
     done_path = tdir / "DONE.json"
@@ -2405,17 +2979,7 @@ def _cancel_task_impl(
         was_queued = is_task_queued(meta)
         ts = now_iso()
         # Write STOPPED.json FIRST so any racing watcher sees it before launching.
-        atomic_write_json(
-            tdir / "STOPPED.json",
-            {
-                "schema_version": SCHEMA_VERSION,
-                "task_id": task_id,
-                "reason": "user_cancelled",
-                "error_class": "cancelled",
-                "error": eff_reason,
-                "stopped_at": ts,
-            },
-        )
+        atomic_write_json(tdir / "STOPPED.json", _build_stopped(ts))
         latest_meta = read_json(tdir / "meta.json") or meta
         latest_cid = str(latest_meta.get("conversation_id") or "").strip()
         if latest_cid:
@@ -2432,7 +2996,7 @@ def _cancel_task_impl(
                     watcher_signaled = True
                 except (ProcessLookupError, PermissionError, OSError):
                     pass
-            latest_meta["state"] = "cancelled"
+            latest_meta["state"] = "cancelled" if error_class == "cancelled" else "stopped"
             latest_meta["cancelled_at"] = ts
             latest_meta["cancel_reason"] = eff_reason
             latest_meta["archive_pending"] = False
@@ -2478,20 +3042,16 @@ def _cancel_task_impl(
                 "remote": rres,
             }
         ts = now_iso()
-        meta["cancelled_at"] = ts
-        meta["cancel_reason"] = eff_reason
-        atomic_write_json(tdir / "meta.json", meta)
-        atomic_write_json(
-            tdir / "STOPPED.json",
-            {
-                "schema_version": SCHEMA_VERSION,
-                "task_id": task_id,
-                "reason": "user_cancelled",
-                "error_class": "cancelled",
-                "error": eff_reason,
-                "stopped_at": ts,
-            },
+        latest_meta = read_json(tdir / "meta.json") or meta
+        merged_bw = _merge_budget_warnings(
+            meta.get("budget_warnings"), latest_meta.get("budget_warnings")
         )
+        if merged_bw or isinstance(latest_meta.get("budget_warnings"), list):
+            latest_meta["budget_warnings"] = merged_bw
+        latest_meta["cancelled_at"] = ts
+        latest_meta["cancel_reason"] = eff_reason
+        atomic_write_json(tdir / "meta.json", latest_meta)
+        atomic_write_json(tdir / "STOPPED.json", _build_stopped(ts))
         return 0, {
             "ok": True,
             "task_id": task_id,
@@ -2620,25 +3180,21 @@ def _cancel_task_impl(
         }
 
     ts = now_iso()
-    meta["cancelled_at"] = ts
-    meta["cancel_reason"] = eff_reason
-    meta["archive_pending"] = False
-    if coord_archived:
-        meta["archived_at"] = ts
-    elif coord_unarchived:
-        meta.pop("archived_at", None)
-    atomic_write_json(tdir / "meta.json", meta)
-    atomic_write_json(
-        tdir / "STOPPED.json",
-        {
-            "schema_version": SCHEMA_VERSION,
-            "task_id": task_id,
-            "reason": "user_cancelled",
-            "error_class": "cancelled",
-            "error": eff_reason,
-            "stopped_at": ts,
-        },
+    latest_meta = read_json(tdir / "meta.json") or meta
+    merged_bw = _merge_budget_warnings(
+        meta.get("budget_warnings"), latest_meta.get("budget_warnings")
     )
+    if merged_bw or isinstance(latest_meta.get("budget_warnings"), list):
+        latest_meta["budget_warnings"] = merged_bw
+    latest_meta["cancelled_at"] = ts
+    latest_meta["cancel_reason"] = eff_reason
+    latest_meta["archive_pending"] = False
+    if coord_archived:
+        latest_meta["archived_at"] = ts
+    elif coord_unarchived:
+        latest_meta.pop("archived_at", None)
+    atomic_write_json(tdir / "meta.json", latest_meta)
+    atomic_write_json(tdir / "STOPPED.json", _build_stopped(ts))
 
     out = {
         "ok": len(rpc_errors) == 0,
@@ -2922,6 +3478,8 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "worktree_branch": meta.get("worktree_branch") or None,
                 "worktree_cleaned": bool(meta.get("worktree_cleaned_at")),
                 "archived": bool(meta.get("archived_at")),
+                "budgets": meta.get("budgets"),
+                "budget_warnings": meta.get("budget_warnings") if isinstance(meta.get("budget_warnings"), list) else [],
                 "created_at": meta.get("created_at"),
             }
         )
@@ -3069,6 +3627,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "link": link,
         "live": snap,
         "tokens": tokens,
+        "budgets": meta.get("budgets"),
+        "budget_warnings": meta.get("budget_warnings") if isinstance(meta.get("budget_warnings"), list) else [],
         "done": done,
         "stopped": stopped,
         "last_assistant_text": tr["last_assistant_text"][:1500],
@@ -3221,6 +3781,28 @@ def cmd_config(args: argparse.Namespace) -> int:
         pol = resolve_archive_policy(cfg)
         mdef = resolve_model_defaults(cfg)
         bpol = resolve_auto_bootstrap_policy(cfg)
+        ucfg = load_user_config()
+        try:
+            bud = resolve_budget_policy(cfg, user_cfg=ucfg)
+        except ValueError as exc:
+            print(
+                json.dumps({"error": "invalid_budgets", "message": str(exc)}, indent=2, ensure_ascii=False),
+                file=sys.stderr,
+            )
+            return 2
+
+        proj_budgets = cfg.get("budgets") if isinstance(cfg.get("budgets"), dict) else {}
+
+        def _budget_src(top_key: str, *budget_keys: str) -> str:
+            for bk in budget_keys:
+                if bk in proj_budgets and proj_budgets[bk] is not None:
+                    return "project"
+            if top_key in cfg and cfg[top_key] is not None:
+                return "project"
+            if top_key in ucfg and ucfg[top_key] is not None:
+                return "user"
+            return "default"
+
         print(
             json.dumps(
                 {
@@ -3236,6 +3818,10 @@ def cmd_config(args: argparse.Namespace) -> int:
                         "default_verifier_model": mdef["raw_verifier_model"],
                         "effective_verifier_model": mdef["verifier_model"],
                         "default_cross_verify": mdef["cross_verify"],
+                        "default_max_runtime": bud["max_runtime"],
+                        "default_max_tokens": bud["max_tokens"],
+                        "default_max_compactions": bud["max_compactions"],
+                        "default_budget_action": bud["action"],
                     },
                     "sources": {
                         **pol["sources"],
@@ -3244,6 +3830,10 @@ def cmd_config(args: argparse.Namespace) -> int:
                         "default_fallback_model": mdef["sources"]["fallback_model"],
                         "default_verifier_model": mdef["sources"]["verifier_model"],
                         "default_cross_verify": mdef["sources"]["cross_verify"],
+                        "default_max_runtime": _budget_src("default_max_runtime", "max_runtime"),
+                        "default_max_tokens": _budget_src("default_max_tokens", "max_tokens"),
+                        "default_max_compactions": _budget_src("default_max_compactions", "max_compactions"),
+                        "default_budget_action": _budget_src("default_budget_action", "action", "budget_action"),
                     },
                     "defaults": DEFAULT_USER_CONFIG,
                 },
@@ -3315,11 +3905,28 @@ def cmd_config(args: argparse.Namespace) -> int:
             else:
                 print("Error: default_cross_verify must be a boolean (true/false/1/0/yes/no/on/off).", file=sys.stderr)
                 return 2
+        elif key in {"default_max_runtime", "default_max_tokens", "default_max_compactions"}:
+            if not re.fullmatch(r"[0-9]+", raw_val):
+                print(f"Error: {key} must be a non-negative integer.", file=sys.stderr)
+                return 2
+            try:
+                ucfg[key] = normalize_budget_int(raw_val, field_name=key)
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+        elif key == "default_budget_action":
+            try:
+                ucfg[key] = normalize_budget_action(raw_val)
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
         else:
             print(
                 "Error: unknown config key. Supported keys: auto_archive, auto_archive_on_resume, "
                 "auto_archive_keep_last, auto_bootstrap_after_compact, default_model, "
-                "default_fallback_model, default_verifier_model, default_cross_verify.",
+                "default_fallback_model, default_verifier_model, default_cross_verify, "
+                "default_max_runtime, default_max_tokens, default_max_compactions, "
+                "default_budget_action.",
                 file=sys.stderr,
             )
             return 2
@@ -3346,6 +3953,50 @@ def cmd_chain_runner(args: argparse.Namespace) -> int:
             max_wait=float(args.max_wait),
             spawn_fn=_execute_spawn,
         )
+    )
+
+
+def _format_chain_budget_limit_output(
+    chain_id: str,
+    status_obj: dict[str, Any],
+    eval_res: dict[str, Any],
+    *,
+    action: str,
+    reason: str,
+    cancelled_queued: list[str] | None = None,
+    cancelled_running: list[str] | None = None,
+) -> str:
+    verb = "Paused" if action == "pause" else "Cancelled"
+    payload: dict[str, Any] = {
+        "error_class": "budget_limit",
+        "reason": reason,
+        "chain_id": chain_id,
+        "action": action,
+        "paused": action == "pause",
+        "stopped": action == "cancel",
+        "budget_status": eval_res,
+    }
+    if cancelled_queued is not None:
+        payload["cancelled_queued"] = cancelled_queued
+    if cancelled_running is not None:
+        payload["cancelled_running"] = cancelled_running
+    note = (
+        "Running tasks were NOT cancelled or archived."
+        if action == "pause"
+        else "Queued steps were cancelled first, then running steps (transcripts preserved)."
+    )
+    return "\n".join(
+        [
+            format_chain_wait_report(status_obj),
+            "",
+            f"## Chain Budget Limit {verb}: `{chain_id}`",
+            f"- **Error Class**: `budget_limit` | **Reason**: `{reason}`",
+            f"- **Action**: {note}",
+            "",
+            "```json",
+            json.dumps(payload, indent=2, ensure_ascii=False),
+            "```",
+        ]
     )
 
 
@@ -3419,11 +4070,15 @@ def _wait_for_chain_tasks(
             "last_snap": {},
             "next_poll_ts": 0.0,
             "last_error": "",
+            "token_cache": {},
         }
 
+    chain_token_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
     t_start = time.time()
     while True:
         now = time.time()
+        # Phase (a): collect already-terminal steps (DONE/STOPPED) and queued transitions first,
+        # so finished chains never false-trigger budgets.
         for tid in task_ids:
             if tid in results:
                 continue
@@ -3435,6 +4090,182 @@ def _wait_for_chain_tasks(
                     continue
                 if qtext != "transitioned":
                     continue
+            tdir = st["tdir"]
+            if (tdir / "DONE.json").exists():
+                if st["is_remote"]:
+                    rep = tdir / "report.md"
+                    text = (
+                        rep.read_text(encoding="utf-8").strip()
+                        if rep.exists()
+                        else (tdir / "DONE.json").read_text(encoding="utf-8").strip()
+                    )
+                else:
+                    text = _finalize_done_local(
+                        tdir, st["meta"], no_archive=bool(no_archive), archive_wait=float(archive_wait)
+                    )
+                results[tid] = (0, text)
+            elif (tdir / "STOPPED.json").exists():
+                stopped_obj = read_json(tdir / "STOPPED.json") or {}
+                if not st["cid"]:
+                    results[tid] = (4, _format_queued_stopped_msg(st["meta"], stopped_obj))
+                elif st["is_remote"]:
+                    results[tid] = (4, _format_remote_stopped_msg(st["meta"], stopped_obj))
+                elif stopped_obj.get("error_class") in _TERMINAL_STOPPED_CLASSES:
+                    snap_t = live_conversation_snapshot(st["cid"])
+                    st["last_snap"] = snap_t
+                    results[tid] = (4, _format_needs_attention(st["meta"], snap_t, stopped_obj))
+
+        if len(results) == len(task_ids):
+            status_obj = (
+                build_chain_status(
+                    chain_id,
+                    live_snap_fn=live_conversation_snapshot,
+                    token_cache=chain_token_cache,
+                )
+                or {}
+            )
+            print(format_chain_wait_report(status_obj))
+            _print_coordinator_health_hint()
+            all_ok = True
+            for tid in task_ids:
+                rc, _ = results[tid]
+                if rc != 0:
+                    all_ok = False
+                    break
+                done_obj = read_json(tasks_dir() / tid / "DONE.json") or {}
+                if done_obj.get("status") != "ok":
+                    all_ok = False
+                    break
+            return 0 if all_ok else 4
+
+        # Phase (b): snapshot active local tasks once (reused in Phase c to avoid double RPC),
+        # then enforce chain-level budgets BEFORE per-task checks so queued steps are cancelled
+        # before running steps when a chain cancel budget is breached.
+        tick_snaps: dict[str, dict[str, Any]] = {}
+        workers_by_conv: dict[str, list[dict[str, Any]]] = {}
+        for tid in task_ids:
+            if tid in results:
+                continue
+            st = states[tid]
+            if is_task_queued(st["meta"]) or st["is_remote"] or not st["cid"]:
+                continue
+            snap = live_conversation_snapshot(st["cid"])
+            st["last_snap"] = snap
+            tick_snaps[tid] = snap
+            workers = snap.get("workers")
+            if isinstance(workers, list):
+                workers_by_conv[st["cid"]] = workers
+
+        cur_record = load_chain_record(chain_id) or record
+        chain_budgets = cur_record.get("budgets")
+        if _has_budget_limit(chain_budgets):
+            need_tokens = (
+                int(chain_budgets.get("max_tokens") or 0) > 0
+                or int(chain_budgets.get("max_compactions") or 0) > 0
+            )
+            usage = compute_chain_usage(
+                chain_id,
+                cache=chain_token_cache,
+                include_live_transcripts=need_tokens,
+                workers_by_conv=workers_by_conv or None,
+            )
+            eval_res = evaluate_budget(
+                chain_budgets,
+                usage.get("elapsed_s"),
+                int(usage.get("total_tokens") or 0),
+                int(usage.get("compactions") or 0),
+                cache_read_tokens=int(usage.get("cache_read_tokens") or 0),
+            )
+            if eval_res["exceeded"]:
+                action = eval_res["action"]
+                reason = f"chain_budget_exceeded:{','.join(eval_res['breached_metrics'])}"
+                newly = update_chain_budget_warnings(chain_id, eval_res, scope="chain")
+                if action == "warn":
+                    for w in newly:
+                        print(f"[Swarmer Chain Budget Warning] {chain_id}: {w['message']}", file=sys.stderr)
+                elif action == "pause":
+                    status_obj = (
+                        build_chain_status(
+                            chain_id,
+                            live_snap_fn=live_conversation_snapshot,
+                            token_cache=chain_token_cache,
+                        )
+                        or {}
+                    )
+                    print(
+                        _format_chain_budget_limit_output(
+                            chain_id,
+                            status_obj,
+                            eval_res,
+                            action="pause",
+                            reason=reason,
+                        )
+                    )
+                    _print_coordinator_health_hint()
+                    return 4
+                elif action == "cancel":
+                    # Cancel queued steps FIRST so upstream cancel cannot race downstream launch.
+                    queued_tids: list[str] = []
+                    running_tids: list[str] = []
+                    for tid in task_ids:
+                        tdir = tasks_dir() / tid
+                        if (tdir / "DONE.json").exists() or (tdir / "STOPPED.json").exists():
+                            continue
+                        cur_meta = read_json(tdir / "meta.json")
+                        if isinstance(cur_meta, dict) and is_task_queued(cur_meta):
+                            queued_tids.append(tid)
+                        else:
+                            running_tids.append(tid)
+                    cancelled_queued: list[str] = []
+                    cancelled_running: list[str] = []
+                    extra_stop = {"reason": reason, "budget_status": eval_res}
+                    for tid in queued_tids:
+                        crc, _ = _cancel_task_impl(
+                            tid,
+                            reason=reason,
+                            error_class="budget_limit",
+                            extra_stopped=extra_stop,
+                        )
+                        if crc == 0:
+                            cancelled_queued.append(tid)
+                    for tid in running_tids:
+                        crc, _ = _cancel_task_impl(
+                            tid,
+                            reason=reason,
+                            error_class="budget_limit",
+                            extra_stopped=extra_stop,
+                        )
+                        if crc == 0:
+                            cancelled_running.append(tid)
+                    status_obj = (
+                        build_chain_status(
+                            chain_id,
+                            live_snap_fn=live_conversation_snapshot,
+                            token_cache=chain_token_cache,
+                        )
+                        or {}
+                    )
+                    print(
+                        _format_chain_budget_limit_output(
+                            chain_id,
+                            status_obj,
+                            eval_res,
+                            action="cancel",
+                            reason=reason,
+                            cancelled_queued=cancelled_queued,
+                            cancelled_running=cancelled_running,
+                        )
+                    )
+                    _print_coordinator_health_hint()
+                    return 4
+
+        # Phase (c): run per-task checks for active non-terminal steps.
+        for tid in task_ids:
+            if tid in results:
+                continue
+            st = states[tid]
+            if is_task_queued(st["meta"]):
+                continue
             if st["is_remote"]:
                 if not st["cid"] and (st["tdir"] / "STOPPED.json").exists():
                     results[tid] = (4, _format_queued_stopped_msg(st["meta"], read_json(st["tdir"] / "STOPPED.json") or {}))
@@ -3446,6 +4277,7 @@ def _wait_for_chain_tasks(
                     st["meta"],
                     st["target_cfg"],
                     pull_artifacts=not bool(no_pull),
+                    state=st,
                 )
                 st["next_poll_ts"] = now + max(3.0, poll_s)
                 if rc is None:
@@ -3458,13 +4290,46 @@ def _wait_for_chain_tasks(
                     stall_timeout=stall_s,
                     no_archive=bool(no_archive),
                     archive_wait=float(archive_wait),
+                    pre_snap=tick_snaps.get(tid),
                 )
                 if rc is None:
                     continue
+            if rc == 2:
+                print(text, file=sys.stderr)
+                return 2
+            # Non-destructive per-task budget pause (no DONE.json / STOPPED.json):
+            # return exit 4 immediately instead of hanging waiting for queued downstream steps.
+            if (
+                rc == 4
+                and not (st["tdir"] / "DONE.json").exists()
+                and not (st["tdir"] / "STOPPED.json").exists()
+                and '"paused": true' in text
+                and '"error_class": "budget_limit"' in text
+            ):
+                status_obj = (
+                    build_chain_status(
+                        chain_id,
+                        live_snap_fn=live_conversation_snapshot,
+                        token_cache=chain_token_cache,
+                    )
+                    or {}
+                )
+                print(format_chain_wait_report(status_obj))
+                print("")
+                print(text)
+                _print_coordinator_health_hint()
+                return 4
             results[tid] = (rc, text)
 
         if len(results) == len(task_ids):
-            status_obj = build_chain_status(chain_id, live_snap_fn=live_conversation_snapshot) or {}
+            status_obj = (
+                build_chain_status(
+                    chain_id,
+                    live_snap_fn=live_conversation_snapshot,
+                    token_cache=chain_token_cache,
+                )
+                or {}
+            )
             print(format_chain_wait_report(status_obj))
             _print_coordinator_health_hint()
             all_ok = True
@@ -3480,7 +4345,14 @@ def _wait_for_chain_tasks(
             return 0 if all_ok else 4
 
         if (time.time() - t_start) >= timeout_s:
-            status_obj = build_chain_status(chain_id, live_snap_fn=live_conversation_snapshot) or {}
+            status_obj = (
+                build_chain_status(
+                    chain_id,
+                    live_snap_fn=live_conversation_snapshot,
+                    token_cache=chain_token_cache,
+                )
+                or {}
+            )
             print(format_chain_wait_report(status_obj))
             print(f"\n> [Swarmer Chain Wait] Timed out after {timeout_s:g}s waiting for chain `{chain_id}`.")
             return 5
@@ -3488,10 +4360,159 @@ def _wait_for_chain_tasks(
         time.sleep(poll_s)
 
 
+def cmd_template_list(args: argparse.Namespace) -> int:
+    res = list_templates(cwd=args.cwd)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_template_show(args: argparse.Namespace) -> int:
+    try:
+        tpl = show_template(args.name, cwd=args.cwd)
+    except ValueError as exc:
+        print(
+            json.dumps({"error": "invalid_template", "message": str(exc)}, indent=2, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        return 2
+    print(json.dumps(tpl, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_template_render(args: argparse.Namespace) -> int:
+    try:
+        variables = parse_var_assignments(args.var)
+        rendered = render_template(args.name, variables=variables, cwd=args.cwd)
+    except ValueError as exc:
+        print(
+            json.dumps({"error": "template_render_error", "message": str(exc)}, indent=2, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        return 2
+    rendered_text = json.dumps(rendered, indent=2, ensure_ascii=False)
+    if args.output is not None:
+        if not args.output.strip():
+            print(
+                json.dumps({"error": "invalid_output_path", "message": "--output path cannot be empty."}, ensure_ascii=False),
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            out_path = Path(args.output).expanduser().resolve()
+            atomic_write_text(out_path, rendered_text + "\n")
+        except OSError as exc:
+            print(
+                json.dumps({"error": "output_write_error", "message": f"Cannot write `{args.output}`: {exc}"}, ensure_ascii=False),
+                file=sys.stderr,
+            )
+            return 2
+    print(rendered_text)
+    return 0
+
+
 def cmd_chain_run(args: argparse.Namespace) -> int:
-    if args.spec_file == "-":
-        raw_text = sys.stdin.read()
+    has_spec = args.spec_file is not None
+    has_tpl = args.template is not None
+    if has_spec and has_tpl:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "exit_code": 2,
+                    "error": "conflicting_chain_source",
+                    "message": "Provide either a positional spec_file or --template, not both.",
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+    if not has_spec and not has_tpl:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "exit_code": 2,
+                    "error": "missing_chain_source",
+                    "message": "Provide either a positional spec_file (or `-` for stdin) or --template <name>.",
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+    if args.var and not has_tpl:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "exit_code": 2,
+                    "error": "var_requires_template",
+                    "message": "--var can only be used together with --template.",
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        cli_budget_override = _build_cli_budget_override(
+            max_runtime=args.max_runtime,
+            max_tokens=args.max_tokens,
+            max_compactions=args.max_compactions,
+            budget_action=args.budget_action,
+        )
+    except ValueError as exc:
+        print(
+            json.dumps(
+                {"ok": False, "exit_code": 2, "error": "invalid_budgets", "message": str(exc)},
+                indent=2,
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    if has_tpl:
+        try:
+            variables = parse_var_assignments(args.var)
+            spec = render_template(args.template, variables=variables, cwd=args.cwd, base_dir=args.cwd)
+        except ValueError as exc:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "exit_code": 2,
+                        "error": "template_render_error",
+                        "message": str(exc),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 2
         base_dir: Path | None = Path(args.cwd).resolve() if args.cwd else Path.cwd()
+    elif args.spec_file == "-":
+        raw_text = sys.stdin.read()
+        base_dir = Path(args.cwd).resolve() if args.cwd else Path.cwd()
+        try:
+            spec = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "exit_code": 2,
+                        "error": "invalid_spec_json",
+                        "message": f"Invalid JSON in chain spec: {exc}",
+                    },
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 2
     else:
         spec_path = Path(args.spec_file).expanduser().resolve()
         try:
@@ -3511,23 +4532,22 @@ def cmd_chain_run(args: argparse.Namespace) -> int:
             )
             return 2
         base_dir = spec_path.parent
-
-    try:
-        spec = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "exit_code": 2,
-                    "error": "invalid_spec_json",
-                    "message": f"Invalid JSON in chain spec: {exc}",
-                },
-                ensure_ascii=False,
-            ),
-            file=sys.stderr,
-        )
-        return 2
+        try:
+            spec = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "exit_code": 2,
+                        "error": "invalid_spec_json",
+                        "message": f"Invalid JSON in chain spec: {exc}",
+                    },
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 2
 
     auto_merge_opt: bool | None = True if args.auto_merge else None
     if args.dry_run:
@@ -3546,19 +4566,67 @@ def cmd_chain_run(args: argparse.Namespace) -> int:
                 defaults_eff["on_dep_failure"] = args.on_dep_failure
             if defaults_eff:
                 spec_eff["defaults"] = defaults_eff
-        validated = validate_chain_spec(spec_eff, base_dir=base_dir)
+        try:
+            validated = validate_chain_spec(spec_eff, base_dir=base_dir)
+        except ValueError as exc:
+            print(
+                json.dumps(
+                    {"ok": False, "exit_code": 2, "error": "invalid_budgets", "message": str(exc)},
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 2
         if not validated.get("ok"):
             print(json.dumps(validated, indent=2, ensure_ascii=False), file=sys.stderr)
             return int(validated.get("exit_code", 2))
-        dry_out = {
+        repo_root_dry = Path(args.cwd or os.getcwd()).resolve()
+        try:
+            proj_cfg_dry, _ = load_project_config(repo_root_dry)
+        except RuntimeError:
+            proj_cfg_dry = {}
+        try:
+            base_budgets = resolve_budget_policy(proj_cfg_dry)
+            resolved_chain_budgets = normalize_budgets_override(
+                validated.get("budgets_overrides") or None,
+                base=base_budgets,
+            )
+            if cli_budget_override:
+                resolved_chain_budgets = normalize_budgets_override(
+                    cli_budget_override,
+                    base=resolved_chain_budgets,
+                )
+        except ValueError as exc:
+            print(
+                json.dumps(
+                    {"ok": False, "exit_code": 2, "error": "invalid_budgets", "message": str(exc)},
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        dry_steps = []
+        for s in validated["steps"]:
+            step_copy = {k: v for k, v in s.items() if k not in {"brief", "budgets_overrides"}}
+            step_copy["budgets"] = normalize_budgets_override(
+                s.get("budgets_overrides") or None,
+                base=resolved_chain_budgets,
+            )
+            dry_steps.append(step_copy)
+        dry_out: dict[str, Any] = {
             "valid": True,
             "name": validated["name"],
             "auto_merge": validated["auto_merge"],
             "merge_strategy": validated["merge_strategy"],
             "on_dep_failure": validated["on_dep_failure"],
+            "budgets": resolved_chain_budgets,
             "layers": validated["layers"],
-            "steps": [{k: v for k, v in s.items() if k != "brief"} for s in validated["steps"]],
+            "steps": dry_steps,
         }
+        if has_tpl:
+            dry_out["template"] = args.template
         print(json.dumps(dry_out, indent=2, ensure_ascii=False))
         return 0
 
@@ -3577,6 +4645,10 @@ def cmd_chain_run(args: argparse.Namespace) -> int:
         auto_merge=auto_merge_opt,
         merge_strategy=args.merge_strategy,
         on_dep_failure=args.on_dep_failure,
+        cli_max_runtime=args.max_runtime,
+        cli_max_tokens=args.max_tokens,
+        cli_max_compactions=args.max_compactions,
+        cli_budget_action=args.budget_action,
         cwd=str(repo_root),
         project_id=proj_id or None,
         parent_coordinator_id=current_cid,
@@ -3887,10 +4959,36 @@ def _extract_targets_sync_argv(raw_argv: list[str]) -> list[str] | None:
     return None
 
 
+def _add_budget_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--max-runtime",
+        type=int,
+        default=None,
+        help="Max wall-clock runtime seconds (>= 0; 0 disables configured default).",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Max active tokens (input+output excluding cache_read_tokens; >= 0; 0 disables).",
+    )
+    parser.add_argument(
+        "--max-compactions",
+        type=int,
+        default=None,
+        help="Max compaction count (>= 0; 0 disables configured default).",
+    )
+    parser.add_argument(
+        "--budget-action",
+        default=None,
+        help=f"Action on budget breach: {', '.join(VALID_BUDGET_ACTIONS)}.",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="swarmer",
-        description="Swarmer v1.4 Mega-Coordinator CLI for Google Antigravity.",
+        description="Swarmer v1.5 Mega-Coordinator CLI for Google Antigravity.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -3970,6 +5068,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--allow-nested", action="store_true", help=argparse.SUPPRESS)
     sp.add_argument("--project-id", help="Override ANTIGRAVITY_PROJECT_ID.")
     sp.add_argument("--cwd", help="Workspace directory path.")
+    _add_budget_args(sp)
     sp.set_defaults(func=cmd_spawn)
 
     rs = sub.add_parser("resume", help="Spawn a clean-context continuation of a stopped/failed/partial task.")
@@ -4023,6 +5122,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip auto-pulling target pull_artifacts when a remote task completes.",
     )
+    _add_budget_args(wt)
     wt.set_defaults(func=cmd_wait)
 
     cn = sub.add_parser("cancel", help="Cancel a running local or remote Swarmer task without deleting transcripts.")
@@ -4179,12 +5279,14 @@ def build_parser() -> argparse.ArgumentParser:
     ch = sub.add_parser("chain", help="Run, inspect, list, wait on, or cancel DAG task chains.")
     ch_sub = ch.add_subparsers(dest="chain_action", required=True)
 
-    ch_run = ch_sub.add_parser("run", help="Validate and launch a DAG task chain from a JSON spec file (or `-` for stdin).")
-    ch_run.add_argument("spec_file", help="Path to chain spec JSON file, or `-` to read from stdin.")
+    ch_run = ch_sub.add_parser("run", help="Validate and launch a DAG task chain from a JSON spec file, `-` for stdin, or --template.")
+    ch_run.add_argument("spec_file", nargs="?", default=None, help="Path to chain spec JSON file, or `-` to read from stdin.")
+    ch_run.add_argument("--template", default=None, help="Chain template name (mutually exclusive with spec_file).")
+    ch_run.add_argument("--var", action="append", default=None, help="Template variable assignment KEY=VALUE (repeatable; requires --template).")
     ch_run.add_argument("--auto-merge", action="store_true", help="Auto-merge completed upstream worktree branches before downstream steps launch.")
     ch_run.add_argument("--merge-strategy", choices=list(VALID_MERGE_STRATEGIES), default=None, help="Override merge strategy (default, ff-only, squash).")
     ch_run.add_argument("--on-dep-failure", choices=list(VALID_ON_DEP_FAILURE), default=None, help="Override on-dep-failure policy (cancel, run).")
-    ch_run.add_argument("--dry-run", action="store_true", help="Validate DAG and print layers/steps without launching tasks.")
+    ch_run.add_argument("--dry-run", action="store_true", help="Validate DAG and print layers/steps/budgets without launching tasks.")
     ch_run.add_argument("--wait", action="store_true", help="Wait for all chain steps to reach terminal state.")
     ch_run.add_argument("--poll", type=float, default=2.0, help="Poll interval seconds when --wait is set (default: 2).")
     ch_run.add_argument("--timeout", type=float, default=3600.0, help="Max wait seconds when --wait is set (default: 3600).")
@@ -4196,7 +5298,27 @@ def build_parser() -> argparse.ArgumentParser:
     ch_run.add_argument("--allow-nested", action="store_true", help=argparse.SUPPRESS)
     ch_run.add_argument("--cwd", help="Workspace directory path.")
     ch_run.add_argument("--project-id", help="Override ANTIGRAVITY_PROJECT_ID.")
+    _add_budget_args(ch_run)
     ch_run.set_defaults(func=cmd_chain_run)
+
+    tpl = sub.add_parser("template", help="List, inspect, and render reusable DAG chain templates.")
+    tpl_sub = tpl.add_subparsers(dest="template_action", required=True)
+
+    tpl_ls = tpl_sub.add_parser("list", help="List available built-in, user, and project chain templates.")
+    tpl_ls.add_argument("--cwd", help="Workspace directory path.")
+    tpl_ls.set_defaults(func=cmd_template_list)
+
+    tpl_sh = tpl_sub.add_parser("show", help="Show full definition of a chain template.")
+    tpl_sh.add_argument("name", help="Template name.")
+    tpl_sh.add_argument("--cwd", help="Workspace directory path.")
+    tpl_sh.set_defaults(func=cmd_template_show)
+
+    tpl_rn = tpl_sub.add_parser("render", help="Render a chain template into a validated chain spec JSON.")
+    tpl_rn.add_argument("name", help="Template name.")
+    tpl_rn.add_argument("--var", action="append", default=None, help="Template variable assignment KEY=VALUE (repeatable).")
+    tpl_rn.add_argument("--output", default=None, help="Optional file path to atomically write rendered JSON.")
+    tpl_rn.add_argument("--cwd", help="Workspace directory path.")
+    tpl_rn.set_defaults(func=cmd_template_render)
 
     ch_st = ch_sub.add_parser("status", help="Show current status of all steps in a task chain.")
     ch_st.add_argument("chain_id", help="Chain ID returned by `chain run`.")
