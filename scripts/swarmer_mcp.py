@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native stdio MCP App server for Swarmer Mission Control (v1.6.0).
+"""Native stdio MCP App server for Swarmer Mission Control (v1.6.1).
 
 Implements newline-delimited JSON-RPC 2.0 over stdin/stdout (UTF-8) using
 Python 3.10+ stdlib only. All diagnostics go to stderr; stdout carries ONLY
@@ -66,7 +66,7 @@ from swarmer_templates import (  # noqa: E402
 )
 
 SERVER_NAME = "swarmer-dashboard"
-SERVER_VERSION = "1.6.0"
+SERVER_VERSION = "1.6.1"
 DASHBOARD_URI = "ui://swarmer/dashboard.html"
 DASHBOARD_MIME = "text/html;profile=mcp-app"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
@@ -958,6 +958,25 @@ def _build_snapshot(
                     )
         except OSError:
             pass
+
+    label_counts: dict[str, int] = {}
+    for pinfo in proj_map.values():
+        if pinfo.get("cwd"):
+            lbl = str(pinfo.get("label") or "")
+            label_counts[lbl] = label_counts.get(lbl, 0) + 1
+    disambiguated_counts: dict[str, int] = {}
+    for pinfo in proj_map.values():
+        pcwd = str(pinfo.get("cwd") or "")
+        lbl = str(pinfo.get("label") or "")
+        if pcwd and label_counts.get(lbl, 0) > 1:
+            parent_name = Path(pcwd).parent.name
+            if parent_name:
+                pinfo["label"] = f"{parent_name}/{lbl}"
+        new_lbl = str(pinfo.get("label") or "")
+        disambiguated_counts[new_lbl] = disambiguated_counts.get(new_lbl, 0) + 1
+    for pinfo in proj_map.values():
+        if pinfo.get("cwd") and disambiguated_counts.get(str(pinfo.get("label") or ""), 0) > 1:
+            pinfo["label"] = f"{pinfo['label']} ({pinfo['project_key'][:10]})"
 
     projects = sorted(
         proj_map.values(),

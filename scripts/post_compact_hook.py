@@ -30,10 +30,10 @@ from swarmer_common import (  # noqa: E402
     atomic_write_json,
     load_project_config,
     now_iso,
-    project_key,
     read_json,
     register_coordinator_session,
     resolve_auto_bootstrap_policy,
+    resolve_project_identity,
     scan_transcript_checkpoints,
     state_root,
     transcript_path_for,
@@ -119,8 +119,14 @@ def _run(event: dict[str, Any]) -> int:
         if not _SWARMER_CMD_RE.search(last_input):
             return _emit_noop()
         cwd = _resolve_cwd(event)
-        project_id = str(event.get("projectId") or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
-        pkey = project_key(project_id or None, cwd)
+        primary_cwd = _first_workspace_path(event) or None
+        ev_pid = str(event.get("projectId") or "").strip() or None
+        project_id, pkey = resolve_project_identity(
+            None,
+            cwd,
+            primary_cwd=primary_cwd,
+            ambient_project_id=ev_pid,
+        )
         tp_raw = str(event.get("transcriptPath") or "").strip()
         tp = Path(tp_raw) if tp_raw else None
         register_coordinator_session(cid, pkey, cwd, project_id=project_id, transcript_path=tp)
@@ -152,9 +158,11 @@ def _run(event: dict[str, Any]) -> int:
 
     # 7. Build zero-RPC offline digest, persist watermark first (idempotent), then emit.
     coord_project_id = str(coord.get("project_id") or "").strip() or None
+    coord_pkey = str(coord.get("project_key") or "").strip() or None
     digest = build_bootstrap_digest(
         cwd=coord_cwd,
         project_id=coord_project_id,
+        project_key_override=coord_pkey,
         limit=5,
         offline=True,
     )

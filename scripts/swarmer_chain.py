@@ -43,10 +43,10 @@ from swarmer_common import (
     load_project_config,
     normalize_budgets_override,
     now_iso,
-    project_key,
     read_json,
     resolve_budget_policy,
     resolve_model,
+    resolve_project_identity,
     state_root,
     tasks_dir,
 )
@@ -919,8 +919,10 @@ def queue_dependent_task(
     elif isinstance(spec_copy.get("budgets"), dict):
         eff_budgets = dict(spec_copy["budgets"])
     cwd_str = str(Path(str(spec_copy.get("cwd") or os.getcwd())).resolve())
-    proj_id = str(spec_copy.get("project_id") or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
-    pkey = str(spec_copy.get("project_key") or project_key(proj_id, cwd_str))
+    raw_spec_pid = str(spec_copy.get("project_id") or "").strip() or None
+    eff_pid, eff_pkey = resolve_project_identity(raw_spec_pid, cwd_str)
+    proj_id = eff_pid
+    pkey = str(spec_copy.get("project_key") or eff_pkey)
     exec_target = str(spec_copy.get("execution_target") or "local").strip() or "local"
     mode = str(spec_copy.get("mode") or "swarm")
     access = str(spec_copy.get("access") or "rw")
@@ -1467,6 +1469,7 @@ def step_queued_task(
             "allow_nested": bool(spawn_spec.get("allow_nested", False)),
             "parent_coordinator_id_override": str(spawn_spec.get("parent_coordinator_id") or ""),
             "project_id_override": spawn_spec.get("project_id") or meta.get("project_id") or None,
+            "project_key_override": str(spawn_spec.get("project_key") or meta.get("project_key") or "").strip() or None,
             "cwd_override": spawn_spec.get("cwd") or meta.get("cwd") or None,
             "existing_task_id": task_id,
             "extra_meta": extra_meta,
@@ -1952,8 +1955,7 @@ def execute_chain_run(
         else (Path(__file__).resolve().parent / "swarmer.py")
     )
     cwd_str = str(Path(cwd or os.getcwd()).resolve())
-    proj_id = (project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
-    pkey = project_key(proj_id, cwd_str)
+    proj_id, pkey = resolve_project_identity(project_id, cwd_str)
 
     try:
         project_cfg, _ = load_project_config(Path(cwd_str))
@@ -2105,6 +2107,7 @@ def execute_chain_run(
                             allow_nested=allow_nested,
                             parent_coordinator_id_override=parent_coordinator_id,
                             project_id_override=proj_id or None,
+                            project_key_override=pkey,
                             cwd_override=cwd_str,
                             existing_task_id=step_task_id,
                             extra_meta={

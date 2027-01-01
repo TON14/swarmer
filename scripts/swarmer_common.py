@@ -133,13 +133,136 @@ def resolve_model(raw: str | None, default: str = DEFAULT_MODEL) -> str:
     return MODEL_ALIASES.get(key, raw.strip())
 
 
-def project_key(project_id: str | None = None, cwd: str | None = None) -> str:
-    pid = (project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
-    if pid:
-        return re.sub(r"[^a-zA-Z0-9._-]", "_", pid)
-    base = str(Path(cwd or os.getcwd()).resolve())
-    digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:12]
-    return f"dir-{digest}"
+def _resolve_git_identity(path: Path) -> tuple[Path, Path] | None:
+    """Walk upward from `path` using pure Python (zero subprocess) to find
+    `(toplevel_root, common_dir)`. Handles linked worktrees via `gitdir:` ->
+    `commondir` and submodules (distinct `gitdir:` without `commondir`).
+    """
+    try:
+        cur = path.expanduser().resolve()
+    except OSError:
+        return None
+    for _ in range(64):
+        dot_git = cur / ".git"
+        try:
+            if dot_git.is_dir():
+                common_dir = dot_git.resolve()
+                commondir_file = dot_git / "commondir"
+                if commondir_file.is_file():
+                    raw_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if raw_common:
+                        cpath = Path(raw_common)
+                        common_dir = (cpath if cpath.is_absolute() else (dot_git / cpath)).resolve()
+                return cur, common_dir
+            if dot_git.is_file():
+                raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+                first_line = raw.splitlines()[0].strip() if raw else ""
+                if first_line.lower().startswith("gitdir:"):
+                    raw_gitdir = first_line.split(":", 1)[1].strip()
+                    if raw_gitdir:
+                        gpath = Path(raw_gitdir)
+                        gitdir = (gpath if gpath.is_absolute() else (cur / gpath)).resolve()
+                        common_dir = gitdir
+                        commondir_file = gitdir / "commondir"
+                        if commondir_file.is_file():
+                            raw_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                            if raw_common:
+                                cpath = Path(raw_common)
+                                common_dir = (cpath if cpath.is_absolute() else (gitdir / cpath)).resolve()
+                        return cur, common_dir
+        except OSError:
+            return None
+        if cur == cur.parent:
+            break
+        cur = cur.parent
+    return None
+
+
+def _primary_workspace_path() -> Path:
+    override = os.environ.get("SWARMER_PRIMARY_WORKSPACE", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return Path(os.getcwd()).resolve()
+
+
+def _canonical_project_root(path: Path) -> Path:
+    resolved = path.expanduser().resolve()
+    git_id = _resolve_git_identity(resolved)
+    if git_id is not None:
+        common_dir = git_id[1]
+        if common_dir.name == ".git":
+            return common_dir.parent
+        return common_dir
+    return resolved
+
+
+def _is_same_workspace(target: Path, primary: Path) -> bool:
+    t_res = target.expanduser().resolve()
+    p_res = primary.expanduser().resolve()
+    t_git = _resolve_git_identity(t_res)
+    p_git = _resolve_git_identity(p_res)
+    if t_git is not None and p_git is not None:
+        return t_git[1] == p_git[1]
+    if p_git is not None:
+        return t_res.is_relative_to(p_git[0])
+    if t_git is not None:
+        return t_git[0].is_relative_to(p_res)
+    return t_res.is_relative_to(p_res)
+
+
+def resolve_project_identity(
+    project_id: str | None = None,
+    cwd: str | None = None,
+    *,
+    primary_cwd: str | None = None,
+    ambient_project_id: str | None = None,
+) -> tuple[str, str]:
+    """Return `(effective_project_id, project_key)` with multi-root isolation.
+
+    - Explicit `project_id` is always honored as-is.
+    - Otherwise, ambient `ANTIGRAVITY_PROJECT_ID` (or `ambient_project_id`) is
+      used only when `cwd` is omitted or resolves to the same workspace / git
+      repository (matching `--git-common-dir`, including linked worktrees and
+      subdirectories, via zero-subprocess `.git` traversal).
+    - Foreign repositories or directories outside the primary workspace receive
+      an isolated deterministic `dir-<12hex>` key and empty `effective_project_id`.
+    """
+    explicit = (project_id or "").strip()
+    if explicit:
+        return explicit, re.sub(r"[^a-zA-Z0-9._-]", "_", explicit)
+
+    env_pid = (ambient_project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+    if env_pid:
+        if cwd is None or not str(cwd).strip():
+            return env_pid, re.sub(r"[^a-zA-Z0-9._-]", "_", env_pid)
+        target = Path(str(cwd)).expanduser()
+        primary = (
+            Path(str(primary_cwd)).expanduser()
+            if primary_cwd and str(primary_cwd).strip()
+            else _primary_workspace_path()
+        )
+        if _is_same_workspace(target, primary):
+            return env_pid, re.sub(r"[^a-zA-Z0-9._-]", "_", env_pid)
+
+    base = _canonical_project_root(Path(str(cwd) if (cwd and str(cwd).strip()) else os.getcwd()))
+    digest = hashlib.sha256(str(base).encode("utf-8")).hexdigest()[:12]
+    return "", f"dir-{digest}"
+
+
+def project_key(
+    project_id: str | None = None,
+    cwd: str | None = None,
+    *,
+    primary_cwd: str | None = None,
+    ambient_project_id: str | None = None,
+) -> str:
+    _eff_pid, pkey = resolve_project_identity(
+        project_id,
+        cwd,
+        primary_cwd=primary_cwd,
+        ambient_project_id=ambient_project_id,
+    )
+    return pkey
 
 
 def tasks_dir() -> Path:

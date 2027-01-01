@@ -109,6 +109,7 @@ from swarmer_common import (  # noqa: E402
     resolve_budget_policy,
     resolve_model,
     resolve_model_defaults,
+    resolve_project_identity,
     save_user_config,
     should_auto_archive,
     state_root,
@@ -427,6 +428,7 @@ def build_child_prompt(
     worktree_path: Path | None,
     worktree_branch: str | None,
     require_clean_tree: bool,
+    workspace_path: Path | None = None,
 ) -> str:
     lines: list[str] = []
     if mode == "swarm":
@@ -463,6 +465,14 @@ def build_child_prompt(
             f"strictly inside `{worktree_path}` (branch `{worktree_branch}`). "
             "Do NOT modify files in the main working tree. Commit all intended changes cleanly before calling `complete`."
         )
+    elif workspace_path is not None:
+        lines.append(
+            f"- **TARGET WORKSPACE**: Operate inside `{workspace_path}`."
+        )
+        if require_clean_tree and access == "rw":
+            lines.append(
+                "- **CLEAN TREE CONTRACT**: This project enforces clean git state on `complete --status ok`."
+            )
     elif require_clean_tree and access == "rw":
         lines.append(
             "- **CLEAN TREE CONTRACT**: This project enforces clean git state on `complete --status ok`."
@@ -793,6 +803,7 @@ def _execute_spawn(
     force: bool = False,
     allow_nested: bool = False,
     project_id_override: str | None = None,
+    project_key_override: str | None = None,
     cwd_override: str | None = None,
     existing_task_id: str | None = None,
     extra_meta: dict[str, Any] | None = None,
@@ -814,8 +825,23 @@ def _execute_spawn(
 
     repo_root = Path(cwd_override or os.getcwd()).resolve()
     cfg, cfg_dir = load_project_config(repo_root)
-    proj_id = (project_id_override or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
-    pkey = project_key(proj_id, str(repo_root))
+    existing_meta_pre = (
+        read_json(tasks_dir() / existing_task_id / "meta.json")
+        if existing_task_id
+        else None
+    )
+    if project_key_override and str(project_key_override).strip():
+        pkey = str(project_key_override).strip()
+        proj_id = (project_id_override or "").strip()
+    elif isinstance(existing_meta_pre, dict) and str(existing_meta_pre.get("project_key") or "").strip():
+        pkey = str(existing_meta_pre["project_key"]).strip()
+        proj_id = (
+            project_id_override.strip()
+            if project_id_override is not None and project_id_override.strip()
+            else str(existing_meta_pre.get("project_id") or "").strip()
+        )
+    else:
+        proj_id, pkey = resolve_project_identity(project_id_override, str(repo_root))
     _maybe_register_coordinator(pkey, str(repo_root), proj_id)
     archive_policy = resolve_archive_policy(cfg, cli_auto_archive=auto_archive_override)
     # Opportunistically sweep any previously completed pending-archive tasks that are now idle
@@ -827,11 +853,6 @@ def _execute_spawn(
     # 2. Resolve model/verification + budget defaults + check shared 429 cooldown
     try:
         effective_budgets = resolve_budget_policy(cfg)
-        existing_meta_pre = (
-            read_json(tasks_dir() / existing_task_id / "meta.json")
-            if existing_task_id
-            else None
-        )
         if isinstance(existing_meta_pre, dict) and isinstance(existing_meta_pre.get("budgets"), dict):
             effective_budgets = normalize_budgets_override(
                 existing_meta_pre["budgets"], base=effective_budgets
@@ -1214,6 +1235,7 @@ def _execute_spawn(
         worktree_path=wt_path,
         worktree_branch=wt_branch,
         require_clean_tree=bool(cfg.get("require_clean_tree", False)),
+        workspace_path=repo_root,
     )
 
     conv_title = f"[Swarmer] {title}"
@@ -1226,8 +1248,11 @@ def _execute_spawn(
         "model": model,
         "prompt": [{"text": prompt}],
     }
-    if proj_id:
-        req_body["projectId"] = proj_id
+    # Keep CreateConversation attached to the active Antigravity workspace project
+    # while meta.json stores the isolated project_id / project_key for state scoping.
+    conv_proj_id = (project_id_override or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+    if conv_proj_id:
+        req_body["projectId"] = conv_proj_id
 
     resp = conversation_rpc("CreateConversation", req_body)
     conv = resp.get("conversation") or {}
@@ -1345,8 +1370,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-        proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
-        pkey = project_key(proj_id, str(repo_root))
+        proj_id, pkey = resolve_project_identity(args.project_id, str(repo_root))
         _maybe_register_coordinator(pkey, str(repo_root), proj_id)
         current_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
         task_id = make_task_id(args.title)
@@ -1368,6 +1392,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             "force": bool(args.force),
             "allow_nested": bool(args.allow_nested),
             "project_id": proj_id or None,
+            "project_key": pkey,
             "cwd": str(repo_root),
             "parent_coordinator_id": current_cid,
             "budgets": queued_budgets,
@@ -1554,6 +1579,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         skip_preflight=bool(args.skip_preflight),
         force=bool(args.force),
         project_id_override=old_meta.get("project_id") or None,
+        project_key_override=str(old_meta.get("project_key") or "").strip() or None,
         cwd_override=old_meta.get("cwd") or None,
     )
     if rc == 0 and not args.keep_old and old_meta.get("execution_target", "local") == "local":
@@ -3408,8 +3434,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     repo_root = Path(args.cwd or os.getcwd()).resolve()
     cfg, _ = load_project_config(repo_root)
-    proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
-    pkey = project_key(proj_id, str(repo_root))
+    proj_id, pkey = resolve_project_identity(args.project_id, str(repo_root))
     _maybe_register_coordinator(pkey, str(repo_root), proj_id)
     archive_policy = resolve_archive_policy(cfg)
     try:
@@ -3644,7 +3669,7 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         limit=args.limit,
         as_json=bool(args.json),
     )
-    proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+    proj_id, _ = resolve_project_identity(args.project_id, str(digest.get("cwd") or os.getcwd()))
     _maybe_register_coordinator(
         str(digest.get("project_key") or ""),
         str(digest.get("cwd") or ""),
@@ -3685,8 +3710,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 def cmd_stats(args: argparse.Namespace) -> int:
     repo_root = Path(args.cwd or os.getcwd()).resolve()
-    proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
-    pkey = project_key(proj_id, str(repo_root))
+    proj_id, pkey = resolve_project_identity(args.project_id, str(repo_root))
     _maybe_register_coordinator(pkey, str(repo_root), proj_id)
     result = compute_stats(
         cwd=args.cwd,
@@ -3700,8 +3724,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
 def cmd_memory(args: argparse.Namespace) -> int:
     repo_root = Path(args.cwd or os.getcwd()).resolve()
-    proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
-    pkey = project_key(proj_id, str(repo_root))
+    proj_id, pkey = resolve_project_identity(args.project_id, str(repo_root))
     _maybe_register_coordinator(pkey, str(repo_root), proj_id)
     mpath = memory_path(pkey)
     ipath = invariants_path(pkey)
@@ -4634,8 +4657,7 @@ def cmd_chain_run(args: argparse.Namespace) -> int:
         return 2
 
     repo_root = Path(args.cwd or os.getcwd()).resolve()
-    proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
-    pkey = project_key(proj_id, str(repo_root))
+    proj_id, pkey = resolve_project_identity(args.project_id, str(repo_root))
     _maybe_register_coordinator(pkey, str(repo_root), proj_id)
     current_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
 
@@ -4695,8 +4717,7 @@ def cmd_chain_status(args: argparse.Namespace) -> int:
 
 def cmd_chain_list(args: argparse.Namespace) -> int:
     repo_root = Path(args.cwd or os.getcwd()).resolve()
-    proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
-    pkey = project_key(proj_id, str(repo_root))
+    _proj_id, pkey = resolve_project_identity(args.project_id, str(repo_root))
     records = list_chain_records(
         limit=max(1, int(args.limit)),
         pkey=None if args.all_projects else pkey,
@@ -4776,7 +4797,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
     elif args.done or args.stopped or args.all:
         want_done = bool(args.done or args.all)
         want_stopped = bool(args.stopped or args.all)
-        pkey = project_key(args.project_id, args.cwd)
+        proj_id, pkey = resolve_project_identity(args.project_id, args.cwd)
         for tdir in sorted(tasks_dir().iterdir()):
             if not tdir.is_dir():
                 continue
@@ -4800,8 +4821,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
             )
 
         # In --all mode, also discover untracked idle `swarmer`-tagged sidebar chats
-        if args.all:
-            proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+        if args.all and (args.all_projects or proj_id):
             list_req: dict[str, Any] = {
                 "pageSize": 100,
                 "includeArchived": False,
@@ -4814,6 +4834,9 @@ def cmd_archive(args: argparse.Namespace) -> int:
                 for conv in resp.get("conversations") or []:
                     cid = str(conv.get("id") or "")
                     if not cid or cid in seen_cids or cid == my_cid:
+                        continue
+                    # Never sweep tracked tasks belonging to a different project_key (e.g. multi-root repo).
+                    if not args.all_projects and (by_conv_dir() / f"{cid}.json").exists():
                         continue
                     st = conv.get("state") or {}
                     if st.get("runState") == "RUN_STATE_RUNNING":

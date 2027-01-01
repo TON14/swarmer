@@ -83,6 +83,7 @@ class TestSwarmerV11(unittest.TestCase):
             {
                 "SWARMER_STATE_DIR": str(self.state_dir),
                 "SWARMER_NO_DETACH": "1",
+                "SWARMER_PRIMARY_WORKSPACE": str(self.workspace),
                 "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
                 "ANTIGRAVITY_PROJECT_ID": "proj-test-1",
                 "ANTIGRAVITY_CONVERSATION_ID": "coord-main-1",
@@ -1174,6 +1175,7 @@ class TestSwarmerWave1(unittest.TestCase):
             {
                 "SWARMER_STATE_DIR": str(self.state_dir),
                 "SWARMER_NO_DETACH": "1",
+                "SWARMER_PRIMARY_WORKSPACE": str(self.workspace),
                 "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
                 "ANTIGRAVITY_PROJECT_ID": "proj-wave1",
                 "ANTIGRAVITY_CONVERSATION_ID": "coord-main-w1",
@@ -2500,6 +2502,7 @@ class TestSwarmerWave2(unittest.TestCase):
             {
                 "SWARMER_STATE_DIR": str(self.state_dir),
                 "SWARMER_NO_DETACH": "1",
+                "SWARMER_PRIMARY_WORKSPACE": str(self.workspace),
                 "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
                 "ANTIGRAVITY_PROJECT_ID": "proj-wave2",
                 "ANTIGRAVITY_CONVERSATION_ID": "coord-main-w2",
@@ -3349,7 +3352,7 @@ print(json.dumps({{"conversation_id": "rem-c2", "result": "ro check"}}))
     def test_ci_workflow_and_plugin_manifest_v13(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         plugin = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.6.0")
+        self.assertEqual(plugin["version"], "1.6.1")
         self.assertEqual(plugin["author"], "TON14")
         self.assertIsInstance(plugin["suggestedPrompts"], list)
         self.assertEqual(len(plugin["suggestedPrompts"]), 3)
@@ -3665,6 +3668,7 @@ class TestSwarmerPostCompactHook(unittest.TestCase):
             {
                 "SWARMER_STATE_DIR": str(self.state_dir),
                 "SWARMER_NO_DETACH": "1",
+                "SWARMER_PRIMARY_WORKSPACE": str(self.workspace),
                 "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
                 "ANTIGRAVITY_PROJECT_ID": "proj-hook",
                 "ANTIGRAVITY_CONVERSATION_ID": "coord-hook-1",
@@ -4507,6 +4511,7 @@ class TestSwarmerChains(unittest.TestCase):
             {
                 "SWARMER_STATE_DIR": str(self.state_dir),
                 "SWARMER_NO_DETACH": "1",
+                "SWARMER_PRIMARY_WORKSPACE": str(self.workspace),
                 "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
                 "ANTIGRAVITY_PROJECT_ID": "proj-chains",
                 "ANTIGRAVITY_CONVERSATION_ID": "coord-main-chain",
@@ -6035,6 +6040,7 @@ class TestSwarmerTemplatesAndBudgets(unittest.TestCase):
             {
                 "SWARMER_STATE_DIR": str(self.state_dir),
                 "SWARMER_NO_DETACH": "1",
+                "SWARMER_PRIMARY_WORKSPACE": str(self.workspace),
                 "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
                 "ANTIGRAVITY_PROJECT_ID": "proj-v15",
                 "ANTIGRAVITY_CONVERSATION_ID": "coord-main-v15",
@@ -7371,6 +7377,7 @@ class TestSwarmerMcpDashboard(unittest.TestCase):
             {
                 "SWARMER_STATE_DIR": str(self.state_dir),
                 "SWARMER_NO_DETACH": "1",
+                "SWARMER_PRIMARY_WORKSPACE": str(self.workspace),
                 "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
                 "ANTIGRAVITY_PROJECT_ID": "proj-v16",
                 "ANTIGRAVITY_CONVERSATION_ID": "coord-main-v16",
@@ -7539,7 +7546,7 @@ class TestSwarmerMcpDashboard(unittest.TestCase):
         self.assertEqual(init_res["protocolVersion"], "2025-06-18")
         self.assertEqual(init_res["capabilities"], {"tools": {}, "resources": {}})
         self.assertEqual(init_res["serverInfo"]["name"], "swarmer-dashboard")
-        self.assertEqual(init_res["serverInfo"]["version"], "1.6.0")
+        self.assertEqual(init_res["serverInfo"]["version"], "1.6.1")
 
         self.assertEqual(parsed[1]["result"], {})
         tools = parsed[2]["result"]["tools"]
@@ -7741,7 +7748,7 @@ class TestSwarmerMcpDashboard(unittest.TestCase):
         summary_lines = open_res["content"][0]["text"].splitlines()
         self.assertLessEqual(len(summary_lines), 12)
         snap = open_res["structuredContent"]
-        self.assertEqual(snap["version"], "1.6.0")
+        self.assertEqual(snap["version"], "1.6.1")
         self.assertTrue(snap["scope"]["all_projects"])
         self.assertEqual({t["task_id"] for t in snap["tasks"]}, {"t-a-done", "t-b-run"})
 
@@ -7888,47 +7895,47 @@ class TestSwarmerMcpDashboard(unittest.TestCase):
         server = swarmer_mcp.SwarmerMcpServer(log_stream=io.StringIO())
         repo = self.root / "cleanup-repo"
         _init_git_repo(repo)
+        with mock.patch.dict(os.environ, {"SWARMER_PRIMARY_WORKSPACE": str(repo)}):
+            t_clean, wt_clean = self._make_git_worktree_task(
+                repo, "t-wt-clean", "swarmer/t-wt-clean", "clean.txt", "clean\n"
+            )
+            t_dirty, wt_dirty = self._make_git_worktree_task(
+                repo, "t-wt-dirty", "swarmer/t-wt-dirty", "dirty_base.txt", "merged\n"
+            )
+            t_unmerged, wt_unmerged = self._make_git_worktree_task(
+                repo, "t-wt-unmerged", "swarmer/t-wt-unmerged", "unmerged.txt", "unmerged\n"
+            )
+            _git(repo, "merge", "--ff-only", "swarmer/t-wt-clean")
+            _git(repo, "merge", "--no-ff", "-m", "merge dirty_base", "swarmer/t-wt-dirty")
+            (wt_dirty / "uncommitted.txt").write_text("do not delete\n", encoding="utf-8")
 
-        t_clean, wt_clean = self._make_git_worktree_task(
-            repo, "t-wt-clean", "swarmer/t-wt-clean", "clean.txt", "clean\n"
-        )
-        t_dirty, wt_dirty = self._make_git_worktree_task(
-            repo, "t-wt-dirty", "swarmer/t-wt-dirty", "dirty_base.txt", "merged\n"
-        )
-        t_unmerged, wt_unmerged = self._make_git_worktree_task(
-            repo, "t-wt-unmerged", "swarmer/t-wt-unmerged", "unmerged.txt", "unmerged\n"
-        )
-        _git(repo, "merge", "--ff-only", "swarmer/t-wt-clean")
-        _git(repo, "merge", "--no-ff", "-m", "merge dirty_base", "swarmer/t-wt-dirty")
-        (wt_dirty / "uncommitted.txt").write_text("do not delete\n", encoding="utf-8")
+            # Dry-run leaves all worktrees intact.
+            dr = self._call_tool(server, "app_cleanup_done", {"dry_run": True, "cwd": str(repo)})
+            self.assertFalse(dr["isError"])
+            dr_data = dr["structuredContent"]
+            self.assertTrue(dr_data["dry_run"])
+            self.assertTrue(dr_data["ok"])
+            self.assertEqual([c["task_id"] for c in dr_data["candidates"]], ["t-wt-clean"])
+            self.assertEqual(dr_data["cleaned"], [])
+            self.assertEqual({s["task_id"] for s in dr_data["skipped"]}, {"t-wt-dirty", "t-wt-unmerged"})
+            self.assertTrue(wt_clean.exists())
+            self.assertTrue(wt_dirty.exists())
+            self.assertTrue(wt_unmerged.exists())
 
-        # Dry-run leaves all worktrees intact.
-        dr = self._call_tool(server, "app_cleanup_done", {"dry_run": True, "cwd": str(repo)})
-        self.assertFalse(dr["isError"])
-        dr_data = dr["structuredContent"]
-        self.assertTrue(dr_data["dry_run"])
-        self.assertTrue(dr_data["ok"])
-        self.assertEqual([c["task_id"] for c in dr_data["candidates"]], ["t-wt-clean"])
-        self.assertEqual(dr_data["cleaned"], [])
-        self.assertEqual({s["task_id"] for s in dr_data["skipped"]}, {"t-wt-dirty", "t-wt-unmerged"})
-        self.assertTrue(wt_clean.exists())
-        self.assertTrue(wt_dirty.exists())
-        self.assertTrue(wt_unmerged.exists())
-
-        # Actual cleanup removes ONLY clean merged worktree and refuses dirty/unmerged.
-        real = self._call_tool(server, "app_cleanup_done", {"dry_run": False, "cwd": str(repo)})
-        self.assertFalse(real["isError"])
-        rdata = real["structuredContent"]
-        self.assertFalse(rdata["dry_run"])
-        self.assertTrue(rdata["ok"])
-        self.assertEqual([c["task_id"] for c in rdata["cleaned"]], ["t-wt-clean"])
-        self.assertEqual({s["task_id"] for s in rdata["skipped"]}, {"t-wt-dirty", "t-wt-unmerged"})
-        self.assertFalse(wt_clean.exists())
-        self.assertTrue(wt_dirty.exists())
-        self.assertTrue(wt_unmerged.exists())
-        self.assertTrue(bool(swarmer.read_json(t_clean / "meta.json").get("worktree_cleaned_at")))
-        self.assertIsNone(swarmer.read_json(t_dirty / "meta.json").get("worktree_cleaned_at"))
-        self.assertIsNone(swarmer.read_json(t_unmerged / "meta.json").get("worktree_cleaned_at"))
+            # Actual cleanup removes ONLY clean merged worktree and refuses dirty/unmerged.
+            real = self._call_tool(server, "app_cleanup_done", {"dry_run": False, "cwd": str(repo)})
+            self.assertFalse(real["isError"])
+            rdata = real["structuredContent"]
+            self.assertFalse(rdata["dry_run"])
+            self.assertTrue(rdata["ok"])
+            self.assertEqual([c["task_id"] for c in rdata["cleaned"]], ["t-wt-clean"])
+            self.assertEqual({s["task_id"] for s in rdata["skipped"]}, {"t-wt-dirty", "t-wt-unmerged"})
+            self.assertFalse(wt_clean.exists())
+            self.assertTrue(wt_dirty.exists())
+            self.assertTrue(wt_unmerged.exists())
+            self.assertTrue(bool(swarmer.read_json(t_clean / "meta.json").get("worktree_cleaned_at")))
+            self.assertIsNone(swarmer.read_json(t_dirty / "meta.json").get("worktree_cleaned_at"))
+            self.assertIsNone(swarmer.read_json(t_unmerged / "meta.json").get("worktree_cleaned_at"))
 
     def test_pin_and_unpin_invariant_roundtrip_and_no_double_hash(self) -> None:
         server = swarmer_mcp.SwarmerMcpServer(log_stream=io.StringIO())
@@ -8158,6 +8165,357 @@ class TestSwarmerMcpDashboard(unittest.TestCase):
             {"jsonrpc": "2.0", "method": "ping"},
         ):
             self.assertIsNone(server.handle_request(notif), msg=f"notif={notif!r}")
+
+
+class TestSwarmerMultiRootIsolation(unittest.TestCase):
+    """Tests for Swarmer v1.6.1 multi-root workspace project_key isolation."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.state_dir = self.root / "state"
+        self.app_data = self.root / "appdata"
+        self.primary = self.root / "primary-repo"
+        self.primary_sub = self.primary / "packages" / "core"
+        self.primary_wt = self.root / "primary-repo-wt"
+        self.prefix_sibling = self.root / "primary-repo-other"
+        self.secondary = self.root / "secondary-repo"
+        self.secondary_sub = self.secondary / "src"
+        self.secondary_wt = self.root / "secondary-repo-wt"
+        self.unrelated_plain = self.root / "plain-outside"
+
+        self.primary_sub.mkdir(parents=True)
+        self.prefix_sibling.mkdir(parents=True)
+        self.secondary_sub.mkdir(parents=True)
+        self.unrelated_plain.mkdir(parents=True)
+
+        _init_git_repo(self.primary)
+        _git(self.primary, "worktree", "add", "-b", "feat-primary", str(self.primary_wt))
+        _init_git_repo(self.secondary)
+        _git(self.secondary, "worktree", "add", "-b", "feat-secondary", str(self.secondary_wt))
+        _init_git_repo(self.prefix_sibling)
+
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "SWARMER_STATE_DIR": str(self.state_dir),
+                "SWARMER_NO_DETACH": "1",
+                "SWARMER_PRIMARY_WORKSPACE": str(self.primary),
+                "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
+                "ANTIGRAVITY_PROJECT_ID": "proj-primary-root",
+                "ANTIGRAVITY_CONVERSATION_ID": "coord-multi-1",
+                "ANTIGRAVITY_LS_ADDRESS": "localhost:9999",
+                "ANTIGRAVITY_CSRF_TOKEN": "test-token",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+        self.loadavg_patch = mock.patch("os.getloadavg", return_value=(0.5, 0.5, 0.5))
+        self.loadavg_patch.start()
+
+    def tearDown(self) -> None:
+        self.loadavg_patch.stop()
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def test_identity_resolution_same_repo_worktree_foreign_and_zero_subprocess(self) -> None:
+        with (
+            mock.patch("subprocess.run", side_effect=AssertionError("must not call subprocess.run")),
+            mock.patch("subprocess.Popen", side_effect=AssertionError("must not call subprocess.Popen")),
+        ):
+            # Omitted cwd, primary root, subdir, and linked worktree all stay on ANTIGRAVITY_PROJECT_ID.
+            for same_cwd in (None, str(self.primary), str(self.primary_sub), str(self.primary_wt)):
+                pid, pkey = swarmer_common.resolve_project_identity(None, same_cwd)
+                self.assertEqual(pid, "proj-primary-root", msg=f"cwd={same_cwd!r}")
+                self.assertEqual(pkey, "proj-primary-root", msg=f"cwd={same_cwd!r}")
+                self.assertEqual(swarmer_common.project_key(None, same_cwd), "proj-primary-root")
+
+            # Linked worktree as primary -> main repo matches too.
+            pid_rev, pkey_rev = swarmer_common.resolve_project_identity(
+                None, str(self.primary), primary_cwd=str(self.primary_wt)
+            )
+            self.assertEqual((pid_rev, pkey_rev), ("proj-primary-root", "proj-primary-root"))
+
+            # Non-git parent dir containing a nested git repo stays on primary project_id.
+            parent_ws = self.root / "parent-ws"
+            nested_repo = parent_ws / "nested-app"
+            nested_repo.mkdir(parents=True)
+            (nested_repo / ".git").mkdir()
+            pid_nest, pkey_nest = swarmer_common.resolve_project_identity(
+                None, str(nested_repo), primary_cwd=str(parent_ws)
+            )
+            self.assertEqual((pid_nest, pkey_nest), ("proj-primary-root", "proj-primary-root"))
+
+            # Foreign git repo, its subdir, and its linked worktree share one isolated dir-<12hex> key.
+            sec_pid, sec_pkey = swarmer_common.resolve_project_identity(None, str(self.secondary))
+            self.assertEqual(sec_pid, "")
+            self.assertRegex(sec_pkey, r"^dir-[0-9a-f]{12}$")
+            self.assertNotEqual(sec_pkey, "proj-primary-root")
+            for alias_cwd in (str(self.secondary_sub), str(self.secondary_wt)):
+                a_pid, a_pkey = swarmer_common.resolve_project_identity(None, alias_cwd)
+                self.assertEqual(a_pid, "")
+                self.assertEqual(a_pkey, sec_pkey, msg=f"alias_cwd={alias_cwd!r}")
+
+            # Sibling prefix-collision repo and outside plain directory are isolated too.
+            pref_pid, pref_pkey = swarmer_common.resolve_project_identity(None, str(self.prefix_sibling))
+            self.assertEqual(pref_pid, "")
+            self.assertRegex(pref_pkey, r"^dir-[0-9a-f]{12}$")
+            self.assertNotEqual(pref_pkey, sec_pkey)
+
+            plain_pid, plain_pkey = swarmer_common.resolve_project_identity(None, str(self.unrelated_plain))
+            self.assertEqual(plain_pid, "")
+            self.assertRegex(plain_pkey, r"^dir-[0-9a-f]{12}$")
+
+            # Explicit --project-id override still wins unconditionally.
+            exp_pid, exp_pkey = swarmer_common.resolve_project_identity("custom-override", str(self.secondary))
+            self.assertEqual((exp_pid, exp_pkey), ("custom-override", "custom-override"))
+
+    def test_memory_spawn_complete_resume_status_stats_bootstrap_archive_and_chain_isolation(self) -> None:
+        # 1. Pin distinct invariants and memory entries in primary vs secondary.
+        rc1, out1, err1 = _run_cli(["memory", "pin", "Primary rule only", "--cwd", str(self.primary)])
+        self.assertEqual(rc1, 0, msg=err1)
+        rc2, out2, err2 = _run_cli(["memory", "pin", "Secondary rule only", "--cwd", str(self.secondary)])
+        self.assertEqual(rc2, 0, msg=err2)
+        sec_pkey = swarmer_common.project_key(None, str(self.secondary))
+        self.assertIn("proj-primary-root", json.loads(out1)["invariants_file"])
+        self.assertIn(sec_pkey, json.loads(out2)["invariants_file"])
+
+        _, show_p, _ = _run_cli(["memory", "show", "--cwd", str(self.primary)])
+        _, show_s, _ = _run_cli(["memory", "show", "--cwd", str(self.secondary)])
+        self.assertIn("Primary rule only", show_p)
+        self.assertNotIn("Secondary rule only", show_p)
+        self.assertIn("Secondary rule only", show_s)
+        self.assertNotIn("Primary rule only", show_s)
+
+        # 2. Spawn in primary and secondary; verify metadata isolation and CreateConversation payload.
+        created: list[dict] = []
+        seq = {"n": 0}
+
+        def fake_rpc(method: str, body: dict) -> dict:
+            if method == "CreateConversation":
+                seq["n"] += 1
+                created.append(body)
+                return {"conversation": {"id": f"conv-mr-{seq['n']}"}}
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_IDLE"}}
+            if method == "ListConversations":
+                if body.get("tags") == ["swarmer"]:
+                    return {
+                        "conversations": [
+                            {"id": "conv-mr-1", "state": {"runState": "RUN_STATE_IDLE"}},
+                            {"id": "conv-mr-2", "state": {"runState": "RUN_STATE_IDLE"}},
+                        ]
+                    }
+                return {"conversations": []}
+            if method == "UpdateConversation":
+                return {}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc):
+            rc_sp_p, out_sp_p, err_sp_p = _run_cli(
+                ["spawn", "--title", "Primary task", "--mode", "single", "--cwd", str(self.primary), "--brief", "work primary"]
+            )
+            self.assertEqual(rc_sp_p, 0, msg=err_sp_p)
+            tid_p = json.loads(out_sp_p)["task_id"]
+
+            rc_sp_s, out_sp_s, err_sp_s = _run_cli(
+                ["spawn", "--title", "Secondary task", "--mode", "single", "--cwd", str(self.secondary), "--brief", "work secondary"]
+            )
+            self.assertEqual(rc_sp_s, 0, msg=err_sp_s)
+            tid_s = json.loads(out_sp_s)["task_id"]
+
+            meta_p = swarmer.read_json(self.state_dir / "tasks" / tid_p / "meta.json")
+            meta_s = swarmer.read_json(self.state_dir / "tasks" / tid_s / "meta.json")
+            self.assertEqual(meta_p["project_key"], "proj-primary-root")
+            self.assertEqual(meta_p["project_id"], "proj-primary-root")
+            self.assertEqual(meta_s["project_key"], sec_pkey)
+            self.assertEqual(meta_s["project_id"], "")
+            self.assertEqual(created[1].get("projectId"), "proj-primary-root")
+            self.assertIn(f"TARGET WORKSPACE**: Operate inside `{self.secondary}`", created[1]["prompt"][0]["text"])
+
+            # Complete secondary task -> memory entry goes ONLY to secondary project.
+            rc_cp_s, _, err_cp_s = _run_cli(
+                [
+                    "complete",
+                    tid_s,
+                    "--status",
+                    "ok",
+                    "--no-archive",
+                    "--summary",
+                    "Completed secondary fix",
+                    "--decisions",
+                    "Secondary isolated decision",
+                ]
+            )
+            self.assertEqual(rc_cp_s, 0, msg=err_cp_s)
+            self.assertIn("Secondary isolated decision", swarmer_common.memory_path(sec_pkey).read_text(encoding="utf-8"))
+            self.assertFalse(swarmer_common.memory_path("proj-primary-root").exists())
+
+            # Resume secondary task even when SWARMER_PRIMARY_WORKSPACE points to secondary -> preserves sec_pkey.
+            with mock.patch.dict(os.environ, {"SWARMER_PRIMARY_WORKSPACE": str(self.secondary)}):
+                rc_res_s, out_res_s, err_res_s = _run_cli(
+                    ["resume", tid_s, "--keep-old", "--note", "follow up"]
+                )
+            self.assertEqual(rc_res_s, 0, msg=err_res_s)
+            tid_s2 = json.loads(out_res_s)["task_id"]
+            self.assertEqual(swarmer.read_json(self.state_dir / "tasks" / tid_s2 / "meta.json")["project_key"], sec_pkey)
+            self.assertEqual(swarmer.read_json(self.state_dir / "tasks" / tid_s2 / "meta.json")["project_id"], "")
+
+            # Primary status, stats, and bootstrap never see secondary tasks or invariants.
+            _, out_st_p, _ = _run_cli(["status", "--cwd", str(self.primary)])
+            _, out_st_s, _ = _run_cli(["status", "--cwd", str(self.secondary)])
+            self.assertEqual([t["task_id"] for t in json.loads(out_st_p)["tasks"]], [tid_p])
+            self.assertEqual({t["task_id"] for t in json.loads(out_st_s)["tasks"]}, {tid_s, tid_s2})
+
+            _, out_stats_p, _ = _run_cli(["stats", "--cwd", str(self.primary)])
+            _, out_stats_s, _ = _run_cli(["stats", "--cwd", str(self.secondary)])
+            self.assertEqual(json.loads(out_stats_p)["total"], 1)
+            self.assertEqual(json.loads(out_stats_s)["total"], 2)
+
+            _, out_bs_p, _ = _run_cli(["bootstrap", "--json", "--cwd", str(self.primary)])
+            _, out_bs_s, _ = _run_cli(["bootstrap", "--json", "--cwd", str(self.secondary)])
+            bs_p = json.loads(out_bs_p)
+            bs_s = json.loads(out_bs_s)
+            self.assertEqual(bs_p["project_key"], "proj-primary-root")
+            self.assertEqual(bs_p["invariants"], ["Primary rule only"])
+            self.assertEqual(bs_s["project_key"], sec_pkey)
+            self.assertEqual(bs_s["invariants"], ["Secondary rule only"])
+
+            # Explicit --project-id primary query must not pull in secondary tasks either.
+            _, out_bs_exp, _ = _run_cli(["bootstrap", "--json", "--project-id", "proj-primary-root", "--cwd", str(self.primary)])
+            bs_exp = json.loads(out_bs_exp)
+            self.assertEqual([t["task_id"] for t in bs_exp["active_tasks"]], [tid_p])
+            self.assertEqual(bs_exp["recent_tasks"], [])
+
+            # Primary `archive --all --dry-run` must NOT sweep tracked secondary conversation conv-mr-2.
+            _, out_arch, _ = _run_cli(["archive", "--all", "--dry-run", "--cwd", str(self.primary)])
+            arch_data = json.loads(out_arch)
+            self.assertNotIn("conv-mr-2", arch_data.get("would_archive", []))
+
+            # Chain run/list scoped to secondary stays isolated from primary.
+            spec_path = self.root / "sec-chain.json"
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "name": "sec-pipe",
+                        "steps": [{"id": "only", "title": "Only sec", "mode": "single", "brief": "do it"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_ch, out_ch, err_ch = _run_cli(["chain", "run", str(spec_path), "--cwd", str(self.secondary)])
+            self.assertEqual(rc_ch, 0, msg=err_ch)
+            sec_chain_id = json.loads(out_ch)["chain_id"]
+            _, out_cl_p, _ = _run_cli(["chain", "list", "--cwd", str(self.primary)])
+            _, out_cl_s, _ = _run_cli(["chain", "list", "--cwd", str(self.secondary)])
+            self.assertEqual(json.loads(out_cl_p)["chains"], [])
+            self.assertEqual([c["chain_id"] for c in json.loads(out_cl_s)["chains"]], [sec_chain_id])
+
+        # 3. MCP dashboard projects[] shows distinct entries with clean labels (and disambiguates duplicate basenames).
+        dup_a = self.root / "client-a" / "app"
+        dup_b = self.root / "client-b" / "app"
+        dup_a.mkdir(parents=True)
+        dup_b.mkdir(parents=True)
+        _init_git_repo(dup_a)
+        _init_git_repo(dup_b)
+        pk_da = swarmer_common.project_key(None, str(dup_a))
+        pk_db = swarmer_common.project_key(None, str(dup_b))
+        for tid_d, d_cwd, d_pk in (("t-dup-a", dup_a, pk_da), ("t-dup-b", dup_b, pk_db)):
+            td = self.state_dir / "tasks" / tid_d
+            td.mkdir(parents=True, exist_ok=True)
+            swarmer.atomic_write_json(
+                td / "meta.json",
+                {
+                    "schema_version": 1,
+                    "task_id": tid_d,
+                    "title": tid_d,
+                    "conversation_id": f"c-{tid_d}",
+                    "execution_target": "local",
+                    "project_id": "",
+                    "project_key": d_pk,
+                    "cwd": str(d_cwd),
+                    "mode": "single",
+                    "access": "rw",
+                    "model": "gemini-helium-xhigh",
+                    "created_ts": time.time(),
+                    "created_at": swarmer_common.now_iso(),
+                },
+            )
+        server = swarmer_mcp.SwarmerMcpServer(log_stream=io.StringIO())
+        snap_all = server.handle_request(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "app_refresh", "arguments": {"all_projects": True}}}
+        )["result"]["structuredContent"]
+        proj_by_key = {p["project_key"]: p for p in snap_all["projects"]}
+        self.assertEqual(proj_by_key["proj-primary-root"]["label"], "primary-repo")
+        self.assertEqual(proj_by_key[sec_pkey]["label"], "secondary-repo")
+        self.assertEqual(proj_by_key[pk_da]["label"], "client-a/app")
+        self.assertEqual(proj_by_key[pk_db]["label"], "client-b/app")
+
+        snap_sec = server.handle_request(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "app_refresh", "arguments": {"cwd": str(self.secondary), "all_projects": False}}}
+        )["result"]["structuredContent"]
+        self.assertEqual(snap_sec["scope"]["project_key"], sec_pkey)
+        self.assertEqual([i["text"] for i in snap_sec["invariants"]], ["Secondary rule only"])
+
+    def test_post_compact_hook_multi_root_zero_subprocess(self) -> None:
+        sec_pkey = swarmer_common.project_key(None, str(self.secondary))
+        swarmer_common.pin_invariant("proj-primary-root", "Primary hook rule")
+        swarmer_common.pin_invariant(sec_pkey, "Secondary hook rule")
+        tp = _write_transcript(
+            self.app_data,
+            "coord-mr-hook",
+            [{"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 1}],
+        )
+        ev_reg = {
+            "conversationId": "coord-mr-hook",
+            "invocationNum": 0,
+            "lastUserInput": "/swarmer start",
+            "projectId": "proj-primary-root",
+            "cwd": str(self.secondary),
+            "workspacePaths": [str(self.primary), str(self.secondary)],
+            "transcriptPath": str(tp),
+        }
+        out_reg = io.StringIO()
+        with (
+            mock.patch("subprocess.run", side_effect=AssertionError("hook must not call subprocess.run")),
+            mock.patch("subprocess.Popen", side_effect=AssertionError("hook must not call subprocess.Popen")),
+            redirect_stdout(out_reg),
+        ):
+            rc = post_compact_hook._run(ev_reg)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out_reg.getvalue()), {})
+        coord = swarmer.read_json(self.state_dir / "coordinators" / "coord-mr-hook.json")
+        self.assertEqual(coord["project_key"], sec_pkey)
+        self.assertEqual(coord["project_id"], "")
+
+        # Trigger a new compaction while cwd/env point at primary -> recovery MUST still use sec_pkey!
+        _write_transcript(
+            self.app_data,
+            "coord-mr-hook",
+            [
+                {"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 1},
+                {"type": "CHECKPOINT", "source": "SYSTEM", "step_index": 5},
+            ],
+        )
+        out_rec = io.StringIO()
+        with (
+            mock.patch("subprocess.run", side_effect=AssertionError("hook must not call subprocess.run")),
+            mock.patch("subprocess.Popen", side_effect=AssertionError("hook must not call subprocess.Popen")),
+            mock.patch.dict(os.environ, {"SWARMER_PRIMARY_WORKSPACE": str(self.secondary)}),
+            redirect_stdout(out_rec),
+        ):
+            rc2 = post_compact_hook._run(
+                {
+                    "conversationId": "coord-mr-hook",
+                    "invocationNum": 0,
+                    "cwd": str(self.secondary),
+                    "transcriptPath": str(tp),
+                }
+            )
+        self.assertEqual(rc2, 0)
+        injected = json.loads(out_rec.getvalue())["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Secondary hook rule", injected)
+        self.assertNotIn("Primary hook rule", injected)
 
 
 if __name__ == "__main__":

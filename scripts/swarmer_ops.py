@@ -24,12 +24,12 @@ from swarmer_common import (
     list_active_cooldowns,
     load_project_config,
     memory_path,
-    project_key,
     read_invariants,
     read_json,
     resolve_archive_policy,
     resolve_budget_policy,
     resolve_model_defaults,
+    resolve_project_identity,
     tasks_dir,
 )
 from swarmer_git import (
@@ -246,6 +246,7 @@ def _build_bootstrap_markdown(digest: dict[str, Any], limit: int) -> str:
 def build_bootstrap_digest(
     cwd: str | Path | None = None,
     project_id: str | None = None,
+    project_key_override: str | None = None,
     limit: int = 5,
     as_json: bool = False,
     offline: bool = False,
@@ -258,7 +259,12 @@ def build_bootstrap_digest(
     _ = as_json  # Returned payload always contains both structured fields and "markdown".
     repo_root = Path(cwd or os.getcwd()).resolve()
     cfg, cfg_dir = load_project_config(repo_root)
-    pkey = project_key(project_id, str(repo_root))
+    if project_key_override and str(project_key_override).strip():
+        pkey = str(project_key_override).strip()
+        eff_pid: str | None = (project_id or "").strip() or None
+    else:
+        eff_pid_raw, pkey = resolve_project_identity(project_id, str(repo_root))
+        eff_pid = eff_pid_raw or None
     eff_limit = max(0, int(limit))
 
     invariants = read_invariants(pkey)
@@ -273,7 +279,7 @@ def build_bootstrap_digest(
         meta = read_json(tdir / "meta.json")
         if not isinstance(meta, dict):
             continue
-        if not _task_matches_project(meta, pkey=pkey, project_id=project_id, all_projects=False):
+        if not _task_matches_project(meta, pkey=pkey, project_id=eff_pid, all_projects=False):
             continue
         done_path = tdir / "DONE.json"
         stopped_path = tdir / "STOPPED.json"
@@ -378,7 +384,11 @@ def build_bootstrap_digest(
             "worktrees": [],
         }
     else:
-        hygiene = collect_worktree_hygiene(project_id=project_id, cwd=repo_root)
+        hygiene = collect_worktree_hygiene(
+            project_id=eff_pid,
+            cwd=repo_root,
+            project_key_filter=pkey if project_key_override else None,
+        )
     digest: dict[str, Any] = {
         "offline": bool(offline),
         "project_key": pkey,
@@ -948,7 +958,8 @@ def compute_stats(
     done_blocked + done_failed + stopped` (0.0 when `finished == 0`).
     """
     repo_root = Path(cwd or os.getcwd()).resolve()
-    pkey = project_key(project_id, str(repo_root))
+    eff_pid_raw, pkey = resolve_project_identity(project_id, str(repo_root))
+    eff_pid = eff_pid_raw or None
     cutoff_ts = (time.time() - float(days) * 86400.0) if days and float(days) > 0 else 0.0
 
     counts = {
@@ -980,7 +991,7 @@ def compute_stats(
         meta = read_json(tdir / "meta.json")
         if not isinstance(meta, dict):
             continue
-        if not _task_matches_project(meta, pkey=pkey, project_id=project_id, all_projects=all_projects):
+        if not _task_matches_project(meta, pkey=pkey, project_id=eff_pid, all_projects=all_projects):
             continue
         if cutoff_ts > 0:
             created_ts = float(meta.get("created_ts") or 0.0) or _parse_iso_ts(meta.get("created_at"))
@@ -1063,8 +1074,9 @@ def compute_stats(
         dur_stats = {"avg": 0.0, "median": 0.0, "max": 0.0, "samples": 0}
 
     hygiene = collect_worktree_hygiene(
-        project_id=project_id,
+        project_id=eff_pid,
         cwd=repo_root,
+        project_key_filter=None if all_projects else (pkey if eff_pid is None else None),
         all_projects=all_projects,
     )
 

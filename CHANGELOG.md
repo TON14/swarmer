@@ -4,6 +4,17 @@ All notable changes to **Swarmer** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1] - 2027-01-01
+
+### Fixed
+- Multi-root workspace `project_key` isolation (`resolve_project_identity` in `scripts/swarmer_common.py`): when `ANTIGRAVITY_PROJECT_ID` is set and `--cwd` targets a different git repository (distinct `--git-common-dir`) or a path outside the primary workspace, Swarmer now derives an isolated `dir-<12hex>` key with empty task `project_id` so primary `invariants.md`, `memory.md`, tasks, chains, stats, and worktree hygiene never leak across repositories.
+- Zero-subprocess `.git` traversal (pure Python walking `.git` directories and `gitdir:`/`commondir` files) keeps linked worktrees and subdirectories bound to their repository while keeping `scripts/post_compact_hook.py` strictly offline and subprocess-free.
+- Preserved exact `project_key` across queued/chained launches, `resume`, `complete`, `wait`, `status`, `stats`, `memory`, `bootstrap`, `archive`, and `swarmer_mcp.py`, and guarded `archive --all` against sweeping tracked conversations belonging to other project keys.
+- Disambiguated duplicate repository basenames in `swarmer_mcp.py` `projects[]` labels (`parent/name`).
+
+### Changed
+- Bumped `plugin.json` and `scripts/swarmer_mcp.py` `SERVER_VERSION` to `1.6.1`.
+
 ## [1.6.0] - 2027-01-01
 
 ### Added
@@ -95,6 +106,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Hybrid remote SSH `targets` (`--compute-target`, `--target` via `agy -p --server`).
 - Initial unit test suite (`tests/test_swarmer.py`).
 
+[1.6.1]: https://github.com/TON14/swarmer/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/TON14/swarmer/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/TON14/swarmer/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/TON14/swarmer/compare/v1.3.1...v1.4.0
