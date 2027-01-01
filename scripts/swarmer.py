@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Swarmer CLI v1.3 — Mega-Coordinator orchestrator for Google Antigravity.
+"""Swarmer CLI v1.4 — Mega-Coordinator orchestrator for Google Antigravity.
 
 Features:
 - Fresh isolated Antigravity sessions (Swarm or single-agent) on exact models
@@ -19,6 +19,8 @@ Features:
   `status --all-targets`, `--compute-target`, `--target`)
 - Operational DX: `bootstrap` post-`/compact` digest, `init` auto-config,
   `doctor` health checks, `stats` telemetry, and worktree hygiene warnings
+- Task chains & DAG pipelines: `spawn --depends-on` deferred launch with
+  auto-merge and upstream context injection, plus `chain run|status|list|wait|cancel`
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -40,6 +43,26 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from swarmer_chain import (  # noqa: E402
+    MAX_COOLDOWN_WAIT_SECONDS,
+    VALID_MERGE_STRATEGIES,
+    VALID_ON_DEP_FAILURE,
+    build_chain_status,
+    cancel_chain_tasks,
+    chains_dir,
+    execute_chain_run,
+    format_chain_wait_report,
+    format_queued_state,
+    is_pid_alive,
+    is_task_queued,
+    list_chain_records,
+    load_chain_record,
+    parse_depends_on,
+    queue_dependent_task,
+    run_chain_watcher,
+    validate_chain_spec,
+    validate_dependencies,
+)
 from swarmer_common import (  # noqa: E402
     CONTEXT_WARN_TOKENS,
     CROSS_VERIFIER_MODEL,
@@ -220,6 +243,8 @@ def apply_keep_last_archive(
             continue
         if meta.get("archived_at"):
             continue
+        if not str(meta.get("conversation_id") or "").strip():
+            continue
         task_policy = str(meta.get("auto_archive") or eff_policy).strip().lower()
         if task_policy == "off":
             continue
@@ -325,6 +350,8 @@ def list_active_sibling_tasks(pkey: str, exclude_task_id: str = "") -> list[dict
         if exclude_task_id and meta.get("task_id") == exclude_task_id:
             continue
         if (tdir / "DONE.json").exists() or (tdir / "STOPPED.json").exists():
+            continue
+        if is_task_queued(meta):
             continue
         if meta.get("execution_target", "local") != "local":
             active.append(meta)
@@ -464,6 +491,58 @@ def build_child_prompt(
     return "\n".join(lines)
 
 
+_PRESERVED_CHAIN_META_KEYS = (
+    "depends_on",
+    "auto_merge_deps",
+    "merge_strategy",
+    "on_dep_failure",
+    "chain_id",
+    "queued_at",
+    "watcher_pid",
+    "merged_dependencies",
+)
+
+
+def _check_recursion_guard(allow_nested: bool = False) -> bool:
+    current_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if current_cid and (by_conv_dir() / f"{current_cid}.json").exists() and not allow_nested:
+        print(
+            json.dumps(
+                {
+                    "error": "recursion_blocked",
+                    "message": (
+                        "Current conversation is already a Swarmer child session. "
+                        "Use native `swarm` workers or `invoke_subagent` instead of spawning nested Swarmer sessions."
+                    ),
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def _apply_chain_meta(
+    meta: dict[str, Any],
+    existing_meta: dict[str, Any] | None,
+    extra_meta: dict[str, Any] | None,
+) -> None:
+    if isinstance(existing_meta, dict):
+        for k in _PRESERVED_CHAIN_META_KEYS:
+            if k in existing_meta and k not in meta:
+                meta[k] = existing_meta[k]
+    if extra_meta:
+        for k, v in extra_meta.items():
+            meta[k] = v
+    if isinstance(existing_meta, dict) or extra_meta:
+        meta["state"] = "active"
+        meta["queued"] = False
+        meta["launched"] = True
+        if not meta.get("launched_at"):
+            meta["launched_at"] = now_iso()
+
+
 def _execute_spawn(
     *,
     title: str,
@@ -489,23 +568,14 @@ def _execute_spawn(
     allow_nested: bool = False,
     project_id_override: str | None = None,
     cwd_override: str | None = None,
+    existing_task_id: str | None = None,
+    extra_meta: dict[str, Any] | None = None,
+    parent_coordinator_id_override: str | None = None,
 ) -> int:
     # 1. Hard recursion guard
     current_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
-    if current_cid and (by_conv_dir() / f"{current_cid}.json").exists() and not allow_nested:
-        print(
-            json.dumps(
-                {
-                    "error": "recursion_blocked",
-                    "message": (
-                        "Current conversation is already a Swarmer child session. "
-                        "Use native `swarm` workers or `invoke_subagent` instead of spawning nested Swarmer sessions."
-                    ),
-                },
-                ensure_ascii=False,
-            ),
-            file=sys.stderr,
-        )
+    parent_cid = current_cid if parent_coordinator_id_override is None else parent_coordinator_id_override
+    if not _check_recursion_guard(allow_nested=allow_nested):
         return 2
 
     if not brief_text.strip():
@@ -697,15 +767,18 @@ def _execute_spawn(
 
     # 6. Resolve nested git repo + worktree setup
     git_repo_root = resolve_git_repo(repo_root, cfg, cfg_dir)
-    task_id = make_task_id(title)
+    task_id = existing_task_id or make_task_id(title)
     tdir = tasks_dir() / task_id
+    created_tdir = not tdir.exists()
+    existing_meta = read_json(tdir / "meta.json") if existing_task_id and tdir.exists() else None
     tdir.mkdir(parents=True, exist_ok=True)
 
     wt_path: Path | None = None
     wt_branch: str | None = None
     if reuse_worktree_path is not None:
         if not reuse_worktree_path.is_dir():
-            shutil.rmtree(tdir, ignore_errors=True)
+            if created_tdir:
+                shutil.rmtree(tdir, ignore_errors=True)
             print(
                 json.dumps(
                     {
@@ -721,7 +794,8 @@ def _execute_spawn(
         wt_branch = reuse_worktree_branch or git_branch(wt_path)
     elif worktree and not execution_target:
         if git_repo_root is None:
-            shutil.rmtree(tdir, ignore_errors=True)
+            if created_tdir:
+                shutil.rmtree(tdir, ignore_errors=True)
             print(
                 json.dumps(
                     {
@@ -736,7 +810,8 @@ def _execute_spawn(
         try:
             wt_path, wt_branch = create_worktree(repo_root, git_repo_root, task_id, cfg)
         except Exception:
-            shutil.rmtree(tdir, ignore_errors=True)
+            if created_tdir:
+                shutil.rmtree(tdir, ignore_errors=True)
             raise
 
     effective_repo = wt_path if wt_path is not None else git_repo_root
@@ -811,7 +886,7 @@ def _execute_spawn(
             "remote_pid": rinfo["remote_pid"],
             "remote_task_dir": rinfo["remote_task_dir"],
             "compute_target": execution_target,
-            "parent_coordinator_id": current_cid,
+            "parent_coordinator_id": parent_cid,
             "project_id": proj_id,
             "project_key": pkey,
             "cwd": str(repo_root),
@@ -833,6 +908,7 @@ def _execute_spawn(
             "brief_path": str(brief_path),
             "pulse_path": str(pulse_path),
         }
+        _apply_chain_meta(meta, existing_meta, extra_meta)
         atomic_write_json(tdir / "meta.json", meta)
         result = {
             "status": "spawned_remote",
@@ -897,7 +973,7 @@ def _execute_spawn(
         "conversation_id": cid,
         "execution_target": "local",
         "compute_target": compute_target or "",
-        "parent_coordinator_id": current_cid,
+        "parent_coordinator_id": parent_cid,
         "project_id": proj_id,
         "project_key": pkey,
         "cwd": str(repo_root),
@@ -921,6 +997,7 @@ def _execute_spawn(
         "brief_path": str(brief_path),
         "pulse_path": str(pulse_path),
     }
+    _apply_chain_meta(meta, existing_meta, extra_meta)
     atomic_write_json(tdir / "meta.json", meta)
     atomic_write_json(by_conv_dir() / f"{cid}.json", {"task_id": task_id, "task_dir": str(tdir)})
 
@@ -963,6 +1040,58 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         return 2
 
     auto_archive_override = "off" if args.keep_open else args.auto_archive
+    dep_ids = parse_depends_on(args.depends_on)
+    if dep_ids:
+        if not _check_recursion_guard(allow_nested=bool(args.allow_nested)):
+            return 2
+        if not brief_text.strip():
+            print("Error: brief cannot be empty.", file=sys.stderr)
+            return 2
+        val = validate_dependencies(dep_ids, on_dep_failure=args.on_dep_failure)
+        if not val.get("ok"):
+            print(json.dumps(val, indent=2, ensure_ascii=False), file=sys.stderr)
+            return int(val.get("exit_code", 2))
+        repo_root = Path(args.cwd or os.getcwd()).resolve()
+        proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+        pkey = project_key(proj_id, str(repo_root))
+        _maybe_register_coordinator(pkey, str(repo_root), proj_id)
+        current_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+        task_id = make_task_id(args.title)
+        spawn_spec = {
+            "title": args.title,
+            "mode": args.mode,
+            "access": args.access,
+            "raw_model": args.model,
+            "raw_verifier_model": args.verifier_model,
+            "cross_verify": args.cross_verify,
+            "fallback_model_raw": args.fallback_model,
+            "no_fallback": bool(args.no_fallback),
+            "worktree": bool(args.worktree),
+            "compute_target": args.compute_target,
+            "execution_target": args.target,
+            "auto_archive_override": auto_archive_override,
+            "strict_sync": bool(args.strict_sync),
+            "skip_preflight": bool(args.skip_preflight),
+            "force": bool(args.force),
+            "allow_nested": bool(args.allow_nested),
+            "project_id": proj_id or None,
+            "cwd": str(repo_root),
+            "parent_coordinator_id": current_cid,
+        }
+        res = queue_dependent_task(
+            task_id=task_id,
+            title=args.title,
+            brief_text=brief_text,
+            depends_on=dep_ids,
+            auto_merge_deps=bool(args.auto_merge_deps),
+            merge_strategy=args.merge_strategy,
+            on_dep_failure=args.on_dep_failure,
+            spawn_spec=spawn_spec,
+            start_watcher=True,
+            script_path=Path(__file__).resolve(),
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
 
     return _execute_spawn(
         title=args.title,
@@ -1620,6 +1749,112 @@ def _poll_remote_once(
     return None, ""
 
 
+def _format_queued_stopped_msg(meta: dict[str, Any], stopped: dict[str, Any]) -> str:
+    task_id = str(meta.get("task_id") or stopped.get("task_id") or "")
+    title = str(meta.get("title") or task_id)
+    err_class = str(stopped.get("error_class") or "runtime_error")
+    reason = str(stopped.get("reason") or "stopped")
+    err = str(stopped.get("error") or "").strip()
+    deps = [str(d) for d in (meta.get("depends_on") or []) if str(d).strip()]
+    lines = [
+        f"## Queued Task Stopped: {title} (`{task_id}`)",
+        f"- **Status**: `needs_attention` | **Error Class**: `{err_class}` (`{reason}`)",
+    ]
+    if meta.get("chain_id"):
+        lines.append(f"- **Chain ID**: `{meta['chain_id']}`")
+    if deps:
+        lines.append(f"- **Depends On**: {', '.join(f'`{d}`' for d in deps)}")
+    failed_deps = stopped.get("failed_dependencies") or []
+    if failed_deps:
+        if isinstance(failed_deps, list):
+            parts = []
+            for item in failed_deps:
+                if isinstance(item, dict):
+                    fid = item.get("task_id") or item.get("id") or "?"
+                    fec = item.get("error_class") or item.get("status") or item.get("reason") or "failed"
+                    parts.append(f"`{fid}` ({fec})")
+                else:
+                    parts.append(f"`{item}`")
+            lines.append(f"- **Failed Dependencies**: {', '.join(parts)}")
+        else:
+            lines.append(f"- **Failed Dependencies**: `{failed_deps}`")
+    if stopped.get("failed_dependency"):
+        lines.append(f"- **Failed Dependency**: `{stopped['failed_dependency']}`")
+    if stopped.get("merge_error"):
+        lines.append(f"- **Merge Error**: `{str(stopped['merge_error'])[:500]}`")
+    if err:
+        lines.append(f"- **Error**: `{err[:500]}`")
+    return "\n".join(lines)
+
+
+def _refresh_wait_state_from_meta(state: dict[str, Any], meta: dict[str, Any]) -> None:
+    exec_target = str(meta.get("execution_target") or "local")
+    is_remote = exec_target != "local"
+    state["meta"] = meta
+    state["cid"] = str(meta.get("conversation_id") or "")
+    state["exec_target"] = exec_target
+    state["is_remote"] = is_remote
+    if is_remote and state["cid"] and state.get("target_cfg") is None:
+        workspace_root = Path(meta.get("cwd") or os.getcwd()).resolve()
+        cfg, _ = load_project_config(workspace_root)
+        state["target_cfg"] = get_target_config(cfg, exec_target)
+    override = state.get("idle_grace_override")
+    if override is None:
+        state["idle_grace"] = 90.0 if meta.get("mode") == "swarm" else 30.0
+    else:
+        state["idle_grace"] = float(override)
+
+
+def _check_queued_task_step(state: dict[str, Any]) -> tuple[int | None, str]:
+    """Single non-blocking poll step for a queued dependent task."""
+    tdir: Path = state["tdir"]
+    meta = read_json(tdir / "meta.json") or state["meta"]
+    state["meta"] = meta
+
+    done_path = tdir / "DONE.json"
+    if done_path.exists():
+        _refresh_wait_state_from_meta(state, meta)
+        return None, "transitioned"
+
+    stopped_path = tdir / "STOPPED.json"
+    if stopped_path.exists():
+        stopped = read_json(stopped_path) or {}
+        return 4, _format_queued_stopped_msg(meta, stopped)
+
+    if not is_task_queued(meta):
+        _refresh_wait_state_from_meta(state, meta)
+        return None, "transitioned"
+
+    watcher_pid = int(meta.get("watcher_pid") or 0)
+    if watcher_pid > 0 and not is_pid_alive(watcher_pid):
+        # Re-read once more to avoid racing a watcher that exited right after launching or stopping.
+        meta2 = read_json(tdir / "meta.json") or meta
+        state["meta"] = meta2
+        if done_path.exists():
+            _refresh_wait_state_from_meta(state, meta2)
+            return None, "transitioned"
+        if stopped_path.exists():
+            stopped2 = read_json(stopped_path) or {}
+            return 4, _format_queued_stopped_msg(meta2, stopped2)
+        if not is_task_queued(meta2):
+            _refresh_wait_state_from_meta(state, meta2)
+            return None, "transitioned"
+        stopped_payload = {
+            "schema_version": SCHEMA_VERSION,
+            "task_id": state["task_id"],
+            "reason": "chain_runner_exited",
+            "error_class": "runtime_error",
+            "error": f"chain watcher pid {watcher_pid} exited before launching task",
+            "stopped_at": now_iso(),
+        }
+        atomic_write_json(stopped_path, stopped_payload)
+        meta2["state"] = "stopped"
+        atomic_write_json(tdir / "meta.json", meta2)
+        return 4, _format_queued_stopped_msg(meta2, stopped_payload)
+
+    return None, ""
+
+
 def _check_local_task_step(
     state: dict[str, Any],
     *,
@@ -1637,9 +1872,12 @@ def _check_local_task_step(
     if done_path.exists():
         return 0, _finalize_done_local(tdir, meta, no_archive=no_archive, archive_wait=archive_wait)
 
+    stopped_path = tdir / "STOPPED.json"
+    if not cid and stopped_path.exists():
+        return 4, _format_queued_stopped_msg(meta, read_json(stopped_path) or {})
+
     snap = live_conversation_snapshot(cid)
     state["last_snap"] = snap
-    stopped_path = tdir / "STOPPED.json"
     existing_stopped = read_json(stopped_path) if stopped_path.exists() else None
     if existing_stopped and existing_stopped.get("error_class") == "cancelled":
         return 4, _format_needs_attention(meta, snap, existing_stopped)
@@ -1699,6 +1937,12 @@ def _check_local_task_step(
 
 
 def _format_timeout_local(meta: dict[str, Any], snap: dict[str, Any]) -> str:
+    if is_task_queued(meta):
+        return (
+            f"## Task Wait Timed Out (Queued): {meta['title']} (`{meta['task_id']}`)\n"
+            f"- **State**: `{format_queued_state(meta)}` | **Watcher PID**: `{meta.get('watcher_pid') or 0}`\n"
+            f"- Task is still waiting on upstream dependencies. Re-run `wait` or `inspect` to check progress."
+        )
     cid = meta["conversation_id"]
     return (
         f"## Task Wait Timed Out: {meta['title']} (`{meta['task_id']}`)\n"
@@ -1713,6 +1957,8 @@ def _pending_task_summary(state: dict[str, Any]) -> str:
     tid = state["task_id"]
     if state.get("sib_state"):
         return f"`{tid}` (`{state['sib_state']}`)"
+    if is_task_queued(state["meta"]):
+        return f"`{tid}` (`{format_queued_state(state['meta'])}`)"
     if state["is_remote"]:
         err = state.get("last_error")
         suffix = f", err={err}" if err else ""
@@ -1726,6 +1972,8 @@ def _pending_task_summary(state: dict[str, Any]) -> str:
 
 def _task_outcome_label(state: dict[str, Any], res: tuple[int, str] | None) -> tuple[str, str]:
     if res is None:
+        if is_task_queued(state["meta"]):
+            return "queued", format_queued_state(state["meta"])
         if state["is_remote"]:
             return "running", f"remote:{state['exec_target']} pid={state['meta'].get('remote_pid')}"
         snap = state.get("last_snap") or {}
@@ -1817,8 +2065,14 @@ def cmd_wait(args: argparse.Namespace) -> int:
     if len(loaded) == 1:
         tid, tdir, meta = loaded[0]
         exec_target = str(meta.get("execution_target") or "local")
-        if exec_target != "local":
+        meta_cid = str(meta.get("conversation_id") or "").strip()
+        queued_start = is_task_queued(meta)
+        if not queued_start and exec_target != "local":
             stopped_existing = read_json(tdir / "STOPPED.json")
+            if not meta_cid and stopped_existing is not None:
+                print(_format_queued_stopped_msg(meta, stopped_existing))
+                _print_coordinator_health_hint()
+                return 4
             if stopped_existing and stopped_existing.get("error_class") == "cancelled":
                 print(_format_remote_stopped_msg(meta, stopped_existing))
                 _print_coordinator_health_hint()
@@ -1847,27 +2101,72 @@ def cmd_wait(args: argparse.Namespace) -> int:
             "task_id": tid,
             "tdir": tdir,
             "meta": meta,
-            "cid": meta["conversation_id"],
-            "is_remote": False,
-            "exec_target": "local",
+            "cid": str(meta.get("conversation_id") or ""),
+            "is_remote": exec_target != "local",
+            "exec_target": exec_target,
+            "target_cfg": None,
             "idle_grace": idle_grace,
+            "idle_grace_override": args.idle_grace,
             "all_idle_since": None,
             "last_snap": {},
+            "next_poll_ts": 0.0,
+            "last_error": "",
         }
         t_start = time.time()
         while True:
-            rc, text = _check_local_task_step(
-                state,
-                stall_timeout=stall_timeout,
-                no_archive=bool(args.no_archive),
-                archive_wait=float(args.archive_wait),
-            )
-            if rc is not None:
-                print(text)
-                _print_coordinator_health_hint()
-                return rc
+            if is_task_queued(state["meta"]):
+                qrc, qtext = _check_queued_task_step(state)
+                if qrc is not None:
+                    print(qtext)
+                    _print_coordinator_health_hint()
+                    return qrc
+                if qtext != "transitioned":
+                    if (time.time() - t_start) >= timeout:
+                        print(_format_timeout_local(state["meta"], state.get("last_snap") or {}))
+                        return 5
+                    time.sleep(poll)
+                    continue
+            if state["is_remote"]:
+                if not state["cid"] and (state["tdir"] / "STOPPED.json").exists():
+                    print(_format_queued_stopped_msg(state["meta"], read_json(state["tdir"] / "STOPPED.json") or {}))
+                    _print_coordinator_health_hint()
+                    return 4
+                now = time.time()
+                if now >= state["next_poll_ts"]:
+                    rc, text = _poll_remote_once(
+                        state["tdir"],
+                        state["meta"],
+                        state["target_cfg"],
+                        pull_artifacts=not bool(args.no_pull),
+                    )
+                    state["next_poll_ts"] = now + max(3.0, poll)
+                    if rc is not None:
+                        print(text)
+                        _print_coordinator_health_hint()
+                        return rc
+                    state["last_error"] = text
+            else:
+                rc, text = _check_local_task_step(
+                    state,
+                    stall_timeout=stall_timeout,
+                    no_archive=bool(args.no_archive),
+                    archive_wait=float(args.archive_wait),
+                )
+                if rc is not None:
+                    print(text)
+                    _print_coordinator_health_hint()
+                    return rc
             if (time.time() - t_start) >= timeout:
-                print(_format_timeout_local(meta, state.get("last_snap") or {}))
+                if state["is_remote"]:
+                    err = state.get("last_error")
+                    extra = f"\n- Last SSH poll error: {err}" if err else ""
+                    print(
+                        f"## Remote Task Wait Timed Out: {state['meta']['title']} (`{tid}`)\n"
+                        f"- **Target**: `{state['exec_target']}` | Remote PID `{state['meta'].get('remote_pid')}` is still running.{extra}\n"
+                        f"- Re-run `wait {tid}` to keep watching."
+                    )
+                else:
+                    print(_format_timeout_local(state["meta"], state.get("last_snap") or {}))
                 return 5
             time.sleep(poll)
 
@@ -1875,9 +2174,10 @@ def cmd_wait(args: argparse.Namespace) -> int:
     states: dict[str, dict[str, Any]] = {}
     for tid, tdir, meta in loaded:
         exec_target = str(meta.get("execution_target") or "local")
+        meta_cid = str(meta.get("conversation_id") or "").strip()
         is_remote = exec_target != "local"
         target_cfg = None
-        if is_remote:
+        if is_remote and not is_task_queued(meta) and meta_cid:
             workspace_root = Path(meta.get("cwd") or os.getcwd()).resolve()
             cfg, _ = load_project_config(workspace_root)
             target_cfg = get_target_config(cfg, exec_target)
@@ -1890,11 +2190,12 @@ def cmd_wait(args: argparse.Namespace) -> int:
             "task_id": tid,
             "tdir": tdir,
             "meta": meta,
-            "cid": meta.get("conversation_id", ""),
+            "cid": meta_cid,
             "is_remote": is_remote,
             "exec_target": exec_target,
             "target_cfg": target_cfg,
             "idle_grace": idle_grace,
+            "idle_grace_override": args.idle_grace,
             "all_idle_since": None,
             "last_snap": {},
             "next_poll_ts": 0.0,
@@ -1909,20 +2210,51 @@ def cmd_wait(args: argparse.Namespace) -> int:
             if tid in results:
                 continue
             st = states[tid]
-            if st["is_remote"]:
-                if now < st["next_poll_ts"]:
+            if is_task_queued(st["meta"]):
+                qrc, qtext = _check_queued_task_step(st)
+                if qrc is not None:
+                    rc, text = qrc, qtext
+                elif qtext != "transitioned":
                     continue
-                rc, text = _poll_remote_once(
-                    st["tdir"],
-                    st["meta"],
-                    st["target_cfg"],
-                    pull_artifacts=not bool(args.no_pull),
-                )
-                st["next_poll_ts"] = now + max(3.0, poll)
-                if rc is None:
-                    st["last_error"] = text
-                    continue
-                st["last_error"] = ""
+                else:
+                    if st["is_remote"]:
+                        rc, text = _poll_remote_once(
+                            st["tdir"],
+                            st["meta"],
+                            st["target_cfg"],
+                            pull_artifacts=not bool(args.no_pull),
+                        )
+                        st["next_poll_ts"] = now + max(3.0, poll)
+                        if rc is None:
+                            st["last_error"] = text
+                            continue
+                        st["last_error"] = ""
+                    else:
+                        rc, text = _check_local_task_step(
+                            st,
+                            stall_timeout=stall_timeout,
+                            no_archive=bool(args.no_archive),
+                            archive_wait=float(args.archive_wait),
+                        )
+                        if rc is None:
+                            continue
+            elif st["is_remote"]:
+                if not st["cid"] and (st["tdir"] / "STOPPED.json").exists():
+                    rc, text = 4, _format_queued_stopped_msg(st["meta"], read_json(st["tdir"] / "STOPPED.json") or {})
+                else:
+                    if now < st["next_poll_ts"]:
+                        continue
+                    rc, text = _poll_remote_once(
+                        st["tdir"],
+                        st["meta"],
+                        st["target_cfg"],
+                        pull_artifacts=not bool(args.no_pull),
+                    )
+                    st["next_poll_ts"] = now + max(3.0, poll)
+                    if rc is None:
+                        st["last_error"] = text
+                        continue
+                    st["last_error"] = ""
             else:
                 rc, text = _check_local_task_step(
                     st,
@@ -1948,6 +2280,8 @@ def cmd_wait(args: argparse.Namespace) -> int:
                         elif (pst["tdir"] / "STOPPED.json").exists():
                             stop_sib = read_json(pst["tdir"] / "STOPPED.json") or {}
                             pst["sib_state"] = f"stopped:{stop_sib.get('error_class') or 'stopped'}"
+                        elif is_task_queued(pst["meta"]):
+                            pst["sib_state"] = format_queued_state(pst["meta"])
                         elif pst["cid"]:
                             pst["last_snap"] = live_conversation_snapshot(pst["cid"])
                     sibling_line = ", ".join(_pending_task_summary(states[t]) for t in pending)
@@ -1970,9 +2304,10 @@ def cmd_wait(args: argparse.Namespace) -> int:
 def _format_needs_attention(
     meta: dict[str, Any], snap: dict[str, Any], stopped: dict[str, Any] | None
 ) -> str:
-    cid = meta["conversation_id"]
-    tr = summarize_transcript(cid)
-    tokens = collect_total_tokens(cid, snap["workers"])
+    cid = str(meta.get("conversation_id") or "").strip()
+    workers = snap.get("workers") or []
+    tr = summarize_transcript(cid) if cid else {}
+    tokens = collect_total_tokens(cid, workers) if cid else {}
     elapsed = round(time.time() - float(meta.get("created_ts", time.time())), 1)
     reason = (stopped or {}).get("reason") or "all_agents_idle_without_complete"
     err_class = (stopped or {}).get("error_class") or classify_failure(
@@ -1981,6 +2316,8 @@ def _format_needs_attention(
         (stopped or {}).get("last_assistant_text") or tr.get("last_assistant_text", ""),
         tr.get("recent_errors"),
     )[0]
+    if err_class in {"dependency_failed", "dependency_merge_failed"} or not cid:
+        return _format_queued_stopped_msg(meta, stopped or {"reason": reason, "error_class": err_class})
     last_msg = (stopped or {}).get("last_assistant_text") or tr.get("last_assistant_text") or ""
     if len(last_msg) > 1200:
         last_msg = last_msg[:1200] + "\n...[truncated]"
@@ -1990,7 +2327,7 @@ def _format_needs_attention(
         f"## Task Needs Attention: {meta['title']} (`{meta['task_id']}`)",
         f"- **Status**: `needs_attention` | **Error Class**: `{err_class}` (`{reason}`) | **Duration**: {elapsed}s",
         f"- **Session**: [[Swarmer] {meta['title']}](conversation://{cid})",
-        f"- **Coordinator**: `{snap['coord_state']}` | **Workers**: {len(snap['workers'])}",
+        f"- **Coordinator**: `{snap['coord_state']}` | **Workers**: {len(workers)}",
         f"- **Tokens**: in={tokens['total_input_tokens']:,}, "
         f"cache={tokens['total_cache_read_tokens']:,}, out={tokens['total_output_tokens']:,}, "
         f"compactions={tokens['total_compactions']}, peak_ctx={tokens['max_context_tokens']:,}",
@@ -2036,42 +2373,93 @@ def _print_needs_attention(
     print(_format_needs_attention(meta, snap, stopped))
 
 
-def cmd_cancel(args: argparse.Namespace) -> int:
-    tdir = tasks_dir() / args.task_id
+def _cancel_task_impl(
+    task_id: str,
+    *,
+    reason: str = "",
+    keep_open: bool = False,
+    force: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    tdir = tasks_dir() / task_id
     meta = read_json(tdir / "meta.json")
     if not meta:
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "error": "unknown_task_id",
-                    "message": f"unknown task_id `{args.task_id}`",
-                },
-                ensure_ascii=False,
-            ),
-            file=sys.stderr,
-        )
-        return 2
+        return 2, {
+            "ok": False,
+            "error": "unknown_task_id",
+            "message": f"unknown task_id `{task_id}`",
+        }
 
-    reason = (args.reason or "").strip() or "cancelled via swarmer.py cancel"
+    eff_reason = (reason or "").strip() or "cancelled via swarmer.py cancel"
     exec_target = str(meta.get("execution_target") or "local")
     my_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
     done_path = tdir / "DONE.json"
+    cid = str(meta.get("conversation_id") or "").strip()
+
+    if is_task_queued(meta) or not cid:
+        if done_path.exists() and not force:
+            return 7, {
+                "ok": False,
+                "error": "task_already_done",
+                "message": f"Task `{task_id}` already has DONE.json. Pass --force to cancel anyway.",
+            }
+        was_queued = is_task_queued(meta)
+        ts = now_iso()
+        # Write STOPPED.json FIRST so any racing watcher sees it before launching.
+        atomic_write_json(
+            tdir / "STOPPED.json",
+            {
+                "schema_version": SCHEMA_VERSION,
+                "task_id": task_id,
+                "reason": "user_cancelled",
+                "error_class": "cancelled",
+                "error": eff_reason,
+                "stopped_at": ts,
+            },
+        )
+        latest_meta = read_json(tdir / "meta.json") or meta
+        latest_cid = str(latest_meta.get("conversation_id") or "").strip()
+        if latest_cid:
+            # Watcher launched the session right before STOPPED.json landed; fall through to cancel it.
+            meta = latest_meta
+            cid = latest_cid
+            exec_target = str(latest_meta.get("execution_target") or exec_target)
+        else:
+            watcher_pid = int(latest_meta.get("watcher_pid") or meta.get("watcher_pid") or 0)
+            watcher_signaled = False
+            if watcher_pid > 0 and is_pid_alive(watcher_pid):
+                try:
+                    os.kill(watcher_pid, signal.SIGTERM)
+                    watcher_signaled = True
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            latest_meta["state"] = "cancelled"
+            latest_meta["cancelled_at"] = ts
+            latest_meta["cancel_reason"] = eff_reason
+            latest_meta["archive_pending"] = False
+            atomic_write_json(tdir / "meta.json", latest_meta)
+            return 0, {
+                "ok": True,
+                "task_id": task_id,
+                "execution_target": exec_target,
+                "queued": was_queued,
+                "conversation_id": "",
+                "watcher_pid": watcher_pid or None,
+                "watcher_signaled": watcher_signaled,
+                "cancelled_at": ts,
+                "reason": eff_reason,
+                "archived_targets": [],
+                "coordinator_archived": False,
+                "coordinator_unarchived": False,
+                "rpc_errors": [],
+            }
 
     if exec_target != "local":
-        if done_path.exists() and not args.force:
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "error": "task_already_done",
-                        "message": f"Task `{args.task_id}` already has DONE.json. Pass --force to cancel anyway.",
-                    },
-                    ensure_ascii=False,
-                ),
-                file=sys.stderr,
-            )
-            return 7
+        if done_path.exists() and not force:
+            return 7, {
+                "ok": False,
+                "error": "task_already_done",
+                "message": f"Task `{task_id}` already has DONE.json. Pass --force to cancel anyway.",
+            }
         workspace_root = Path(meta.get("cwd") or os.getcwd()).resolve()
         _maybe_register_coordinator(
             str(meta.get("project_key") or project_key(meta.get("project_id"), str(workspace_root))),
@@ -2080,84 +2468,54 @@ def cmd_cancel(args: argparse.Namespace) -> int:
         )
         cfg, _ = load_project_config(workspace_root)
         target_cfg = get_target_config(cfg, exec_target)
-        rres = cancel_remote_task(meta, target_cfg, reason=reason)
+        rres = cancel_remote_task(meta, target_cfg, reason=eff_reason)
         if not rres.get("ok"):
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "task_id": args.task_id,
-                        "execution_target": exec_target,
-                        "error": rres.get("error") or "remote_cancel_failed",
-                        "remote": rres,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                ),
-                file=sys.stderr,
-            )
-            return 7
+            return 7, {
+                "ok": False,
+                "task_id": task_id,
+                "execution_target": exec_target,
+                "error": rres.get("error") or "remote_cancel_failed",
+                "remote": rres,
+            }
         ts = now_iso()
         meta["cancelled_at"] = ts
-        meta["cancel_reason"] = reason
+        meta["cancel_reason"] = eff_reason
         atomic_write_json(tdir / "meta.json", meta)
         atomic_write_json(
             tdir / "STOPPED.json",
             {
                 "schema_version": SCHEMA_VERSION,
-                "task_id": args.task_id,
+                "task_id": task_id,
                 "reason": "user_cancelled",
                 "error_class": "cancelled",
-                "error": reason,
+                "error": eff_reason,
                 "stopped_at": ts,
             },
         )
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "task_id": args.task_id,
-                    "execution_target": exec_target,
-                    "cancelled_at": ts,
-                    "reason": reason,
-                    "remote": rres,
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        )
-        return 0
+        return 0, {
+            "ok": True,
+            "task_id": task_id,
+            "execution_target": exec_target,
+            "cancelled_at": ts,
+            "reason": eff_reason,
+            "remote": rres,
+        }
 
-    cid = str(meta.get("conversation_id") or "").strip()
-    if my_cid and cid and my_cid == cid and not args.force:
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "error": "caller_self_cancel_blocked",
-                    "message": (
-                        f"Refusing to cancel caller's own session (`{my_cid}`). Pass --force to override."
-                    ),
-                },
-                ensure_ascii=False,
+    if my_cid and cid and my_cid == cid and not force:
+        return 2, {
+            "ok": False,
+            "error": "caller_self_cancel_blocked",
+            "message": (
+                f"Refusing to cancel caller's own session (`{my_cid}`). Pass --force to override."
             ),
-            file=sys.stderr,
-        )
-        return 2
+        }
 
-    if done_path.exists() and not args.force:
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "error": "task_already_done",
-                    "message": f"Task `{args.task_id}` already has DONE.json. Pass --force to cancel anyway.",
-                },
-                ensure_ascii=False,
-            ),
-            file=sys.stderr,
-        )
-        return 7
+    if done_path.exists() and not force:
+        return 7, {
+            "ok": False,
+            "error": "task_already_done",
+            "message": f"Task `{task_id}` already has DONE.json. Pass --force to cancel anyway.",
+        }
 
     snap = (
         live_conversation_snapshot(cid)
@@ -2172,41 +2530,26 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     )
     if snap.get("error"):
         err_msg = str(snap["error"])
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "task_id": args.task_id,
-                    "execution_target": "local",
-                    "conversation_id": cid,
-                    "error": f"rpc_error:{err_msg}",
-                    "rpc_errors": [{"conversation_id": cid, "action": "snapshot", "error": err_msg}],
-                },
-                indent=2,
-                ensure_ascii=False,
-            ),
-            file=sys.stderr,
-        )
-        return 1
+        return 1, {
+            "ok": False,
+            "task_id": task_id,
+            "execution_target": "local",
+            "conversation_id": cid,
+            "error": f"rpc_error:{err_msg}",
+            "rpc_errors": [{"conversation_id": cid, "action": "snapshot", "error": err_msg}],
+        }
 
     workers = snap.get("workers") or []
     worker_ids = [str(w.get("id") or "").strip() for w in workers if w.get("id")]
 
-    if my_cid and my_cid in worker_ids and not args.force:
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "error": "caller_self_cancel_blocked",
-                    "message": (
-                        f"Refusing to cancel caller's own session (`{my_cid}`). Pass --force to override."
-                    ),
-                },
-                ensure_ascii=False,
+    if my_cid and my_cid in worker_ids and not force:
+        return 2, {
+            "ok": False,
+            "error": "caller_self_cancel_blocked",
+            "message": (
+                f"Refusing to cancel caller's own session (`{my_cid}`). Pass --force to override."
             ),
-            file=sys.stderr,
-        )
-        return 2
+        }
 
     cancel_cwd = Path(meta.get("cwd") or os.getcwd()).resolve()
     _maybe_register_coordinator(
@@ -2221,7 +2564,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
         if w.get("id") and w.get("runState") == "RUN_STATE_RUNNING"
     ]
     coord_is_running = snap.get("coord_state") == "RUN_STATE_RUNNING"
-    if cid and (coord_is_running or not args.keep_open) and cid not in targets:
+    if cid and (coord_is_running or not keep_open) and cid not in targets:
         targets.append(cid)
 
     archived_targets: list[str] = []
@@ -2238,7 +2581,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 
     coord_archived = cid in archived_targets
     coord_unarchived = False
-    if args.keep_open and coord_archived:
+    if keep_open and coord_archived:
         t0 = time.time()
         coord_state = snap.get("coord_state")
         check_err: str | None = None
@@ -2264,9 +2607,9 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 
     archive_errors = [e for e in rpc_errors if e.get("action") == "archive"]
     if archive_errors:
-        out = {
+        return 1, {
             "ok": False,
-            "task_id": args.task_id,
+            "task_id": task_id,
             "execution_target": "local",
             "conversation_id": cid,
             "error": "archive_rpc_failed",
@@ -2275,12 +2618,10 @@ def cmd_cancel(args: argparse.Namespace) -> int:
             "coordinator_unarchived": coord_unarchived,
             "rpc_errors": rpc_errors,
         }
-        print(json.dumps(out, indent=2, ensure_ascii=False), file=sys.stderr)
-        return 1
 
     ts = now_iso()
     meta["cancelled_at"] = ts
-    meta["cancel_reason"] = reason
+    meta["cancel_reason"] = eff_reason
     meta["archive_pending"] = False
     if coord_archived:
         meta["archived_at"] = ts
@@ -2291,28 +2632,39 @@ def cmd_cancel(args: argparse.Namespace) -> int:
         tdir / "STOPPED.json",
         {
             "schema_version": SCHEMA_VERSION,
-            "task_id": args.task_id,
+            "task_id": task_id,
             "reason": "user_cancelled",
             "error_class": "cancelled",
-            "error": reason,
+            "error": eff_reason,
             "stopped_at": ts,
         },
     )
 
     out = {
         "ok": len(rpc_errors) == 0,
-        "task_id": args.task_id,
+        "task_id": task_id,
         "execution_target": "local",
         "conversation_id": cid,
         "cancelled_at": ts,
-        "reason": reason,
+        "reason": eff_reason,
         "archived_targets": archived_targets,
         "coordinator_archived": coord_archived,
         "coordinator_unarchived": coord_unarchived,
         "rpc_errors": rpc_errors,
     }
-    print(json.dumps(out, indent=2, ensure_ascii=False))
-    return 0 if not rpc_errors else 1
+    return (0 if not rpc_errors else 1), out
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    rc, payload = _cancel_task_impl(
+        args.task_id,
+        reason=args.reason or "",
+        keep_open=bool(args.keep_open),
+        force=bool(args.force),
+    )
+    stream = sys.stdout if rc == 0 else sys.stderr
+    print(json.dumps(payload, indent=2, ensure_ascii=False), file=stream)
+    return rc
 
 
 def cmd_merge(args: argparse.Namespace) -> int:
@@ -2523,6 +2875,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         error_class = None
         compactions = None
         max_ctx = None
+        queued = is_task_queued(meta)
         if done:
             state = f"done:{done.get('status', 'ok')}"
             tok = done.get("tokens") or {}
@@ -2531,24 +2884,30 @@ def cmd_status(args: argparse.Namespace) -> int:
         elif stopped:
             error_class = stopped.get("error_class") or stopped.get("reason", "unknown")
             state = f"stopped:{error_class}"
+        elif queued:
+            state = format_queued_state(meta)
         elif exec_target != "local":
             state = f"running_remote:{exec_target}"
         else:
-            snap = live_conversation_snapshot(meta["conversation_id"])
-            if snap["any_running"]:
-                state = (
-                    f"running (coord={snap['coord_state']}, "
-                    f"workers={snap['running_workers_count']}/{len(snap['workers'])})"
-                )
+            cid = str(meta.get("conversation_id") or "").strip()
+            if not cid:
+                state = str(meta.get("state") or "unknown")
             else:
-                state = f"idle_no_report (workers={len(snap['workers'])})"
+                snap = live_conversation_snapshot(cid)
+                if snap["any_running"]:
+                    state = (
+                        f"running (coord={snap['coord_state']}, "
+                        f"workers={snap['running_workers_count']}/{len(snap['workers'])})"
+                    )
+                else:
+                    state = f"idle_no_report (workers={len(snap['workers'])})"
         items.append(
             {
                 "task_id": meta["task_id"],
                 "title": meta["title"],
                 "mode": meta["mode"],
                 "access": meta["access"],
-                "model": meta["model"],
+                "model": meta.get("model", ""),
                 "execution_target": exec_target,
                 "state": state,
                 "error_class": error_class,
@@ -2557,7 +2916,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "conversation_id": meta["conversation_id"],
                 "link": (
                     f"[[Swarmer] {meta['title']}](conversation://{meta['conversation_id']})"
-                    if exec_target == "local"
+                    if exec_target == "local" and not queued and meta.get("conversation_id")
                     else None
                 ),
                 "worktree_branch": meta.get("worktree_branch") or None,
@@ -2649,15 +3008,40 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     if not meta:
         print(f"Error: unknown task_id `{args.task_id}`", file=sys.stderr)
         return 2
-    cid = meta["conversation_id"]
+    cid = str(meta.get("conversation_id") or "")
     exec_target = meta.get("execution_target", "local")
     done = read_json(tdir / "DONE.json")
     stopped = read_json(tdir / "STOPPED.json")
-    if exec_target == "local":
+    if is_task_queued(meta) and not done and not stopped:
+        wpid = int(meta.get("watcher_pid") or 0)
+        snap = {
+            "state": "queued",
+            "depends_on": list(meta.get("depends_on") or []),
+            "watcher_pid": wpid,
+            "watcher_alive": is_pid_alive(wpid) if wpid > 0 else False,
+        }
+        tr = {"last_assistant_text": ""}
+        tokens = {}
+        link = None
+    elif exec_target == "local" and cid:
         snap = live_conversation_snapshot(cid)
         tr = summarize_transcript(cid)
         tokens = collect_total_tokens(cid, snap["workers"])
         link = f"[[Swarmer] {meta['title']}](conversation://{cid})"
+    elif not cid:
+        fallback_state = (
+            "stopped"
+            if stopped
+            else ("done" if done else str(meta.get("state") or "unknown"))
+        )
+        snap = {
+            "state": fallback_state,
+            "execution_target": exec_target,
+            "depends_on": list(meta.get("depends_on") or []),
+        }
+        tr = {"last_assistant_text": ""}
+        tokens = {}
+        link = None
     else:
         snap = {
             "execution_target": exec_target,
@@ -2954,6 +3338,339 @@ def cmd_archive_when_idle(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_chain_runner(args: argparse.Namespace) -> int:
+    return int(
+        run_chain_watcher(
+            args.task_id,
+            poll=float(args.poll),
+            max_wait=float(args.max_wait),
+            spawn_fn=_execute_spawn,
+        )
+    )
+
+
+def _wait_for_chain_tasks(
+    chain_id: str,
+    *,
+    poll: float = 2.0,
+    timeout: float = 3600.0,
+    stall_timeout: float = 600.0,
+    no_archive: bool = False,
+    no_pull: bool = False,
+    archive_wait: float = 20.0,
+    idle_grace: float | None = None,
+) -> int:
+    record = load_chain_record(chain_id)
+    if not record:
+        print(
+            json.dumps(
+                {"error": "unknown_chain_id", "message": f"unknown chain_id `{chain_id}`"},
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    poll_s = max(1.0, float(poll))
+    timeout_s = float(timeout)
+    stall_s = float(stall_timeout)
+
+    step_task_ids: list[str] = []
+    for step in record.get("steps") or []:
+        if isinstance(step, dict) and step.get("task_id"):
+            step_task_ids.append(str(step["task_id"]))
+    task_ids = list(dict.fromkeys(step_task_ids))
+
+    states: dict[str, dict[str, Any]] = {}
+    results: dict[str, tuple[int, str]] = {}
+    for tid in task_ids:
+        tdir = tasks_dir() / tid
+        meta = read_json(tdir / "meta.json")
+        if not meta:
+            results[tid] = (4, f"## Missing Task Metadata (`{tid}`)")
+            continue
+        exec_target = str(meta.get("execution_target") or "local")
+        meta_cid = str(meta.get("conversation_id") or "").strip()
+        is_remote = exec_target != "local"
+        if not meta_cid and (tdir / "STOPPED.json").exists():
+            results[tid] = (4, _format_queued_stopped_msg(meta, read_json(tdir / "STOPPED.json") or {}))
+            continue
+        target_cfg = None
+        if is_remote and not is_task_queued(meta) and meta_cid:
+            workspace_root = Path(meta.get("cwd") or os.getcwd()).resolve()
+            cfg, _ = load_project_config(workspace_root)
+            target_cfg = get_target_config(cfg, exec_target)
+        eff_grace = (
+            float(idle_grace)
+            if idle_grace is not None
+            else (90.0 if meta.get("mode") == "swarm" else 30.0)
+        )
+        states[tid] = {
+            "task_id": tid,
+            "tdir": tdir,
+            "meta": meta,
+            "cid": meta_cid,
+            "is_remote": is_remote,
+            "exec_target": exec_target,
+            "target_cfg": target_cfg,
+            "idle_grace": eff_grace,
+            "idle_grace_override": idle_grace,
+            "all_idle_since": None,
+            "last_snap": {},
+            "next_poll_ts": 0.0,
+            "last_error": "",
+        }
+
+    t_start = time.time()
+    while True:
+        now = time.time()
+        for tid in task_ids:
+            if tid in results:
+                continue
+            st = states[tid]
+            if is_task_queued(st["meta"]):
+                qrc, qtext = _check_queued_task_step(st)
+                if qrc is not None:
+                    results[tid] = (qrc, qtext)
+                    continue
+                if qtext != "transitioned":
+                    continue
+            if st["is_remote"]:
+                if not st["cid"] and (st["tdir"] / "STOPPED.json").exists():
+                    results[tid] = (4, _format_queued_stopped_msg(st["meta"], read_json(st["tdir"] / "STOPPED.json") or {}))
+                    continue
+                if now < st["next_poll_ts"]:
+                    continue
+                rc, text = _poll_remote_once(
+                    st["tdir"],
+                    st["meta"],
+                    st["target_cfg"],
+                    pull_artifacts=not bool(no_pull),
+                )
+                st["next_poll_ts"] = now + max(3.0, poll_s)
+                if rc is None:
+                    st["last_error"] = text
+                    continue
+                st["last_error"] = ""
+            else:
+                rc, text = _check_local_task_step(
+                    st,
+                    stall_timeout=stall_s,
+                    no_archive=bool(no_archive),
+                    archive_wait=float(archive_wait),
+                )
+                if rc is None:
+                    continue
+            results[tid] = (rc, text)
+
+        if len(results) == len(task_ids):
+            status_obj = build_chain_status(chain_id, live_snap_fn=live_conversation_snapshot) or {}
+            print(format_chain_wait_report(status_obj))
+            _print_coordinator_health_hint()
+            all_ok = True
+            for tid in task_ids:
+                rc, _ = results[tid]
+                if rc != 0:
+                    all_ok = False
+                    break
+                done_obj = read_json(tasks_dir() / tid / "DONE.json") or {}
+                if done_obj.get("status") != "ok":
+                    all_ok = False
+                    break
+            return 0 if all_ok else 4
+
+        if (time.time() - t_start) >= timeout_s:
+            status_obj = build_chain_status(chain_id, live_snap_fn=live_conversation_snapshot) or {}
+            print(format_chain_wait_report(status_obj))
+            print(f"\n> [Swarmer Chain Wait] Timed out after {timeout_s:g}s waiting for chain `{chain_id}`.")
+            return 5
+
+        time.sleep(poll_s)
+
+
+def cmd_chain_run(args: argparse.Namespace) -> int:
+    if args.spec_file == "-":
+        raw_text = sys.stdin.read()
+        base_dir: Path | None = Path(args.cwd).resolve() if args.cwd else Path.cwd()
+    else:
+        spec_path = Path(args.spec_file).expanduser().resolve()
+        try:
+            raw_text = spec_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "exit_code": 2,
+                        "error": "spec_read_error",
+                        "message": f"Cannot read chain spec `{spec_path}`: {exc}",
+                    },
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        base_dir = spec_path.parent
+
+    try:
+        spec = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "exit_code": 2,
+                    "error": "invalid_spec_json",
+                    "message": f"Invalid JSON in chain spec: {exc}",
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    auto_merge_opt: bool | None = True if args.auto_merge else None
+    if args.dry_run:
+        spec_eff = dict(spec) if isinstance(spec, dict) else spec
+        if isinstance(spec_eff, dict):
+            defaults_eff = dict(spec_eff["defaults"]) if isinstance(spec_eff.get("defaults"), dict) else {}
+            if auto_merge_opt is not None:
+                spec_eff["auto_merge"] = True
+                defaults_eff["auto_merge_deps"] = True
+                defaults_eff["auto_merge"] = True
+            if args.merge_strategy is not None:
+                spec_eff["merge_strategy"] = args.merge_strategy
+                defaults_eff["merge_strategy"] = args.merge_strategy
+            if args.on_dep_failure is not None:
+                spec_eff["on_dep_failure"] = args.on_dep_failure
+                defaults_eff["on_dep_failure"] = args.on_dep_failure
+            if defaults_eff:
+                spec_eff["defaults"] = defaults_eff
+        validated = validate_chain_spec(spec_eff, base_dir=base_dir)
+        if not validated.get("ok"):
+            print(json.dumps(validated, indent=2, ensure_ascii=False), file=sys.stderr)
+            return int(validated.get("exit_code", 2))
+        dry_out = {
+            "valid": True,
+            "name": validated["name"],
+            "auto_merge": validated["auto_merge"],
+            "merge_strategy": validated["merge_strategy"],
+            "on_dep_failure": validated["on_dep_failure"],
+            "layers": validated["layers"],
+            "steps": [{k: v for k, v in s.items() if k != "brief"} for s in validated["steps"]],
+        }
+        print(json.dumps(dry_out, indent=2, ensure_ascii=False))
+        return 0
+
+    if not _check_recursion_guard(allow_nested=bool(args.allow_nested)):
+        return 2
+
+    repo_root = Path(args.cwd or os.getcwd()).resolve()
+    proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+    pkey = project_key(proj_id, str(repo_root))
+    _maybe_register_coordinator(pkey, str(repo_root), proj_id)
+    current_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+
+    result, rc = execute_chain_run(
+        spec,
+        base_dir=base_dir,
+        auto_merge=auto_merge_opt,
+        merge_strategy=args.merge_strategy,
+        on_dep_failure=args.on_dep_failure,
+        cwd=str(repo_root),
+        project_id=proj_id or None,
+        parent_coordinator_id=current_cid,
+        allow_nested=bool(args.allow_nested),
+        start_watcher=True,
+        script_path=Path(__file__).resolve(),
+        spawn_fn=_execute_spawn,
+    )
+    if rc != 0 and not result.get("chain_id"):
+        print(json.dumps(result, indent=2, ensure_ascii=False), file=sys.stderr)
+        return rc
+
+    if args.wait and result.get("chain_id"):
+        wait_rc = _wait_for_chain_tasks(
+            str(result["chain_id"]),
+            poll=float(args.poll),
+            timeout=float(args.timeout),
+            stall_timeout=float(args.stall_timeout),
+            no_archive=bool(args.no_archive),
+            no_pull=bool(args.no_pull),
+            archive_wait=float(args.archive_wait),
+            idle_grace=args.idle_grace,
+        )
+        return wait_rc if rc == 0 else rc
+
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return rc
+
+
+def cmd_chain_status(args: argparse.Namespace) -> int:
+    status_obj = build_chain_status(args.chain_id, live_snap_fn=live_conversation_snapshot)
+    if status_obj is None:
+        print(
+            json.dumps(
+                {"error": "unknown_chain_id", "message": f"unknown chain_id `{args.chain_id}`"},
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+    print(json.dumps(status_obj, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_chain_list(args: argparse.Namespace) -> int:
+    repo_root = Path(args.cwd or os.getcwd()).resolve()
+    proj_id = (args.project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+    pkey = project_key(proj_id, str(repo_root))
+    records = list_chain_records(
+        limit=max(1, int(args.limit)),
+        pkey=None if args.all_projects else pkey,
+        all_projects=bool(args.all_projects),
+    )
+    print(
+        json.dumps(
+            {
+                "project_key": None if args.all_projects else pkey,
+                "all_projects": bool(args.all_projects),
+                "chains_count": len(records),
+                "chains": records,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def cmd_chain_wait(args: argparse.Namespace) -> int:
+    return _wait_for_chain_tasks(
+        args.chain_id,
+        poll=float(args.poll),
+        timeout=float(args.timeout),
+        stall_timeout=float(args.stall_timeout),
+        no_archive=bool(args.no_archive),
+        no_pull=bool(args.no_pull),
+        archive_wait=float(args.archive_wait),
+        idle_grace=args.idle_grace,
+    )
+
+
+def cmd_chain_cancel(args: argparse.Namespace) -> int:
+    def _cancel_fn(task_id: str, reason: str) -> int:
+        rc, _ = _cancel_task_impl(task_id, reason=reason)
+        return rc
+
+    res = cancel_chain_tasks(args.chain_id, _cancel_fn, reason=args.reason or "")
+    if not res.get("ok") and res.get("error") == "unknown_chain_id":
+        print(json.dumps(res, indent=2, ensure_ascii=False), file=sys.stderr)
+        return 2
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0 if res.get("ok", True) else 1
+
+
 def _parse_iso_ts(raw: str | None) -> float:
     if not raw:
         return 0.0
@@ -3173,7 +3890,7 @@ def _extract_targets_sync_argv(raw_argv: list[str]) -> list[str] | None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="swarmer",
-        description="Swarmer v1.3 Mega-Coordinator CLI for Google Antigravity.",
+        description="Swarmer v1.4 Mega-Coordinator CLI for Google Antigravity.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -3202,6 +3919,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable cross-verify even if enabled in project or user config.",
     )
     sp.add_argument("--worktree", action="store_true", help="Create an isolated git worktree for parallel writes.")
+    sp.add_argument(
+        "--depends-on",
+        action="append",
+        default=None,
+        help="Upstream task ID(s) to wait for before launching (comma-separated or repeatable).",
+    )
+    sp.add_argument(
+        "--auto-merge-deps",
+        action="store_true",
+        help="Auto-merge completed upstream dependency worktree branches before launching this task.",
+    )
+    sp.add_argument(
+        "--merge-strategy",
+        choices=list(VALID_MERGE_STRATEGIES),
+        default="default",
+        help="Merge strategy when --auto-merge-deps is set (default, ff-only, squash).",
+    )
+    sp.add_argument(
+        "--on-dep-failure",
+        choices=list(VALID_ON_DEP_FAILURE),
+        default="cancel",
+        help="Action if an upstream dependency fails: cancel (default) or run.",
+    )
     sp.add_argument(
         "--compute-target",
         help="Remote target name from .swarmer.json to pre-flight and inject into pulse.md (local execution).",
@@ -3429,6 +4169,61 @@ def build_parser() -> argparse.ArgumentParser:
     awi.add_argument("task_id")
     awi.add_argument("--max-wait", type=float, default=30.0)
     awi.set_defaults(func=cmd_archive_when_idle)
+
+    cr = sub.add_parser("_chain-runner", help=argparse.SUPPRESS)
+    cr.add_argument("task_id")
+    cr.add_argument("--poll", type=float, default=2.0)
+    cr.add_argument("--max-wait", type=float, default=86400.0)
+    cr.set_defaults(func=cmd_chain_runner)
+
+    ch = sub.add_parser("chain", help="Run, inspect, list, wait on, or cancel DAG task chains.")
+    ch_sub = ch.add_subparsers(dest="chain_action", required=True)
+
+    ch_run = ch_sub.add_parser("run", help="Validate and launch a DAG task chain from a JSON spec file (or `-` for stdin).")
+    ch_run.add_argument("spec_file", help="Path to chain spec JSON file, or `-` to read from stdin.")
+    ch_run.add_argument("--auto-merge", action="store_true", help="Auto-merge completed upstream worktree branches before downstream steps launch.")
+    ch_run.add_argument("--merge-strategy", choices=list(VALID_MERGE_STRATEGIES), default=None, help="Override merge strategy (default, ff-only, squash).")
+    ch_run.add_argument("--on-dep-failure", choices=list(VALID_ON_DEP_FAILURE), default=None, help="Override on-dep-failure policy (cancel, run).")
+    ch_run.add_argument("--dry-run", action="store_true", help="Validate DAG and print layers/steps without launching tasks.")
+    ch_run.add_argument("--wait", action="store_true", help="Wait for all chain steps to reach terminal state.")
+    ch_run.add_argument("--poll", type=float, default=2.0, help="Poll interval seconds when --wait is set (default: 2).")
+    ch_run.add_argument("--timeout", type=float, default=3600.0, help="Max wait seconds when --wait is set (default: 3600).")
+    ch_run.add_argument("--stall-timeout", type=float, default=600.0, help="Stall timeout seconds when --wait is set (default: 600).")
+    ch_run.add_argument("--archive-wait", type=float, default=20.0, help="Idle archive wait seconds when --wait is set (default: 20).")
+    ch_run.add_argument("--idle-grace", type=float, default=None, help="Idle grace override when --wait is set.")
+    ch_run.add_argument("--no-archive", action="store_true", help="Skip auto-archiving when --wait finishes.")
+    ch_run.add_argument("--no-pull", action="store_true", help="Skip pulling remote artifacts when --wait finishes.")
+    ch_run.add_argument("--allow-nested", action="store_true", help=argparse.SUPPRESS)
+    ch_run.add_argument("--cwd", help="Workspace directory path.")
+    ch_run.add_argument("--project-id", help="Override ANTIGRAVITY_PROJECT_ID.")
+    ch_run.set_defaults(func=cmd_chain_run)
+
+    ch_st = ch_sub.add_parser("status", help="Show current status of all steps in a task chain.")
+    ch_st.add_argument("chain_id", help="Chain ID returned by `chain run`.")
+    ch_st.set_defaults(func=cmd_chain_status)
+
+    ch_ls = ch_sub.add_parser("list", help="List recent task chains.")
+    ch_ls.add_argument("--limit", type=int, default=15)
+    ch_ls.add_argument("--all-projects", action="store_true")
+    ch_ls.add_argument("--cwd", help="Workspace directory path.")
+    ch_ls.add_argument("--project-id", help="Override ANTIGRAVITY_PROJECT_ID.")
+    ch_ls.set_defaults(func=cmd_chain_list)
+
+    ch_wt = ch_sub.add_parser("wait", help="Wait for all steps of a task chain to reach terminal state.")
+    ch_wt.add_argument("chain_id", help="Chain ID returned by `chain run`.")
+    ch_wt.add_argument("--poll", type=float, default=2.0, help="Poll interval seconds (default: 2).")
+    ch_wt.add_argument("--timeout", type=float, default=3600.0, help="Max wait seconds (default: 3600).")
+    ch_wt.add_argument("--stall-timeout", type=float, default=600.0, help="Stall timeout seconds (default: 600).")
+    ch_wt.add_argument("--archive-wait", type=float, default=20.0, help="Max seconds to wait for idle before auto-archiving (default: 20).")
+    ch_wt.add_argument("--idle-grace", type=float, default=None, help="Override idle grace seconds.")
+    ch_wt.add_argument("--no-archive", action="store_true", help="Skip auto-archiving when wait finishes.")
+    ch_wt.add_argument("--no-pull", action="store_true", help="Skip pulling remote artifacts when wait finishes.")
+    ch_wt.set_defaults(func=cmd_chain_wait)
+
+    ch_cn = ch_sub.add_parser("cancel", help="Cancel queued and running steps in a task chain.")
+    ch_cn.add_argument("chain_id", help="Chain ID returned by `chain run`.")
+    ch_cn.add_argument("--reason", default="", help="Optional cancellation reason.")
+    ch_cn.set_defaults(func=cmd_chain_cancel)
 
     md = sub.add_parser("models", help="List supported model aliases and defaults.")
     md.add_argument("--cwd", help="Workspace directory path for resolving project .swarmer.json defaults.")

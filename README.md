@@ -1,4 +1,4 @@
-# Swarmer — Mega-Coordinator Plugin for Google Antigravity (`v1.3.1`)
+# Swarmer — Mega-Coordinator Plugin for Google Antigravity (`v1.4.0`)
 
 **Swarmer** позволяет общаться с Antigravity в **одной удобной сессии (Мега-координаторе)**, не жертвуя качеством ответов из-за переполнения контекста.
 
@@ -74,6 +74,19 @@
     - **Zero-RPC offline bootstrap**: строит дайджест через `build_bootstrap_digest(..., offline=True)` без вызовов `ConversationService`, без `git`-подпроцессов и без рекурсивного обхода worktree; при любой ошибке или невалидном входе безопасно завершается с `{}` и кодом `0`.
     - **Управление**: `config set auto_bootstrap_after_compact true|false` (по умолчанию `true`) или ключ `"auto_bootstrap_after_compact"` в `.swarmer.json` (приоритет: `.swarmer.json > user config > default`). Ручная команда `swarmer.py bootstrap` остаётся доступной.
 
+### Цепочки задач и DAG-пайплайны (`v1.4.0`)
+17. **Отложенный запуск зависимостей (`spawn --depends-on`) и декларативные DAG-цепочки (`chain`)**:
+    - `swarmer.py spawn --depends-on <id1,id2> [--auto-merge-deps] [--merge-strategy default|ff-only|squash] [--on-dep-failure cancel|run]` ставит задачу в очередь (`queued`) без преждевременного создания worktree, фиксации `base_sha`, генерации `pulse.md` или вызова `ConversationService` RPC.
+    - Валидация перед постановкой в очередь проверяет неизвестные зависимости и циклы (`exit 2`), а также уже упавшие зависимости при `--on-dep-failure cancel` (`exit 4`). Рекурсивный guard для дочерних сессий действует как обычно.
+    - Фоновый watcher запускает задачу с тем же `task_id` только после завершения всех upstream-зависимостей:
+      - **Атомарная блокировка запуска и мерджа**: `.launch.lock` гарантирует однократный запуск, а per-repo merge lock защищает одновременный `--auto-merge-deps` у параллельных fan-out задач (повторное чтение метаданных зависимости под блокировкой исключает двойной мердж).
+      - **Контекст upstream**: блок `## Upstream Dependency Results` (статус, `base_sha..head_sha`/`merged_commit`, изменённые файлы, `summary`, `decisions` и причина сбоя при `--on-dep-failure run`) автоматически добавляется в brief downstream-задачи. При `--auto-merge-deps` worktree downstream-задачи создаётся уже поверх нового смёрженного `HEAD`.
+      - **Распространение сбоев и канонические классы ошибок**: при `--on-dep-failure cancel` ошибка upstream записывает `STOPPED.json` с `error_class: "dependency_failed"` и каскадно отменяет следующие шаги; при конфликте авто-мерджа мердж чисто откатывается и записывается `error_class: "dependency_merge_failed"` без запуска downstream. При `--on-dep-failure run` downstream стартует с контекстом ошибки. При `exit 8` (429 cooldown) watcher один раз ждёт окончания cooldown (с проверкой отмены) и повторяет запуск.
+      - **Интеграция с жизненным циклом**: `wait` отслеживает переход `queued -> launched -> done/stopped` (и фиксирует смерть `watcher_pid` как `chain_runner_exited`, `exit 4`), `cancel` на `queued`-задаче записывает `STOPPED.json` без вызова RPC, а `status`, `inspect`, `stats` и offline `build_bootstrap_digest(offline=True)` отображают `queued`-задачи без RPC.
+    - **DAG-команды `chain`**:
+      - `chain run <spec.json> [--auto-merge] [--merge-strategy default|ff-only|squash] [--on-dep-failure cancel|run] [--dry-run] [--wait]` (поддерживает `-` для stdin, топологическую сортировку Кана по параллельным слоям, детекцию циклов, внешние `task_id` и `--dry-run`).
+      - `chain status <chain_id>`, `chain list`, `chain wait <chain_id>` и `chain cancel <chain_id>` (сначала отменяет `queued`-шаги, затем активные).
+
 ---
 
 ## CI (GitHub Actions)
@@ -147,6 +160,7 @@ ln -s "$(pwd)/swarmer" ~/.gemini/config/plugins/swarmer
 # Делегирование и ожидание
 python3 scripts/swarmer.py spawn --title "Auth refactor" --mode swarm --cross-verify --fallback-model neon-xhigh --brief "..."
 python3 scripts/swarmer.py spawn --title "Quick fix" --mode single --no-fallback --no-cross-verify --brief "..."
+python3 scripts/swarmer.py spawn --title "E2E suite" --mode swarm --worktree --depends-on <id1,id2> --auto-merge-deps --merge-strategy squash --on-dep-failure cancel --brief "..."
 python3 scripts/swarmer.py wait <task_id> --stall-timeout 600
 python3 scripts/swarmer.py wait <task_id> --no-pull          # не вытягивать remote pull_artifacts
 python3 scripts/swarmer.py wait <id1> <id2>                   # ждать все и вывести сводную таблицу
@@ -156,6 +170,14 @@ python3 scripts/swarmer.py merge <task_id> --dry-run
 python3 scripts/swarmer.py merge <task_id> --squash
 python3 scripts/swarmer.py resume <task_id> --reuse-worktree --note "Fix edge case"
 python3 scripts/swarmer.py cleanup --done --dry-run
+
+# Цепочки задач и DAG-пайплайны (v1.4.0)
+python3 scripts/swarmer.py chain run pipeline.json --dry-run
+python3 scripts/swarmer.py chain run pipeline.json --auto-merge --merge-strategy ff-only --on-dep-failure cancel --wait
+python3 scripts/swarmer.py chain status <chain_id>
+python3 scripts/swarmer.py chain list
+python3 scripts/swarmer.py chain wait <chain_id>
+python3 scripts/swarmer.py chain cancel <chain_id> --reason "Superseded"
 
 # Восстановление, диагностика и аналитика
 python3 scripts/swarmer.py bootstrap                          # компактный дайджест после /compact
@@ -197,11 +219,12 @@ python3 scripts/swarmer.py archive --all --all-projects
 ```text
 swarmer/
 ├── .github/workflows/ci.yml # CI: py_compile, AST stdlib-only audit, unittest, doctor (Python 3.10 & 3.12)
-├── plugin.json              # Манифест плагина v1.3.1
+├── plugin.json              # Манифест плагина v1.4.0
 ├── hooks.json               # Хуки жизненного цикла (Stop + PreInvocation)
 ├── assets/logo.svg
 ├── scripts/
-│   ├── swarmer.py           # CLI оркестрации (spawn, wait, cancel, merge, complete, resume, cleanup, bootstrap, init, doctor, stats, status, targets, models, inspect, config, memory, cooldown, archive)
+│   ├── swarmer.py           # CLI оркестрации (spawn, chain, wait, cancel, merge, complete, resume, cleanup, bootstrap, init, doctor, stats, status, targets, models, inspect, config, memory, cooldown, archive)
+│   ├── swarmer_chain.py     # Очередь зависимостей, отложенный запуск (.launch.lock), merge lock, контекст upstream, DAG-пайплайны
 │   ├── swarmer_common.py    # Конфиг .swarmer.json, RPC, телеметрия транскриптов, классификация сбоев, 429 cooldown
 │   ├── swarmer_git.py       # Nested git repo, worktree/cleanup хуки, гигиена worktree, pre-flight ресурсов, complete_gate_cmd, pulse.md
 │   ├── swarmer_ops.py       # Реализация bootstrap, init, doctor и stats
@@ -212,5 +235,5 @@ swarmer/
 │   ├── swarmer/SKILL.md         # Скилл Мега-координатора (/swarmer)
 │   └── swarmer-runner/SKILL.md  # Скилл исполнения для свежих дочерних сессий
 └── tests/
-    └── test_swarmer.py      # Unit-тесты компонентов v1.3 (Wave 1 + Wave 2)
+    └── test_swarmer.py      # Unit-тесты компонентов v1.3–v1.4 (Wave 1, Wave 2, post-compact hook, task chains/DAG)
 ```

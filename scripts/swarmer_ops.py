@@ -133,6 +133,14 @@ def _worktree_merge_status(
         return None, 0, False
 
 
+def _is_queued_meta(meta: dict[str, Any]) -> bool:
+    return (
+        bool(meta.get("queued"))
+        and not bool(meta.get("launched"))
+        and not str(meta.get("conversation_id") or "").strip()
+    )
+
+
 def _truncate(text: str, max_len: int = 120) -> str:
     clean = " ".join(str(text or "").split())
     if len(clean) <= max_len:
@@ -267,6 +275,9 @@ def build_bootstrap_digest(
         elif has_stopped:
             stopped_obj = read_json(stopped_path) or {}
             status = f"stopped:{stopped_obj.get('error_class') or stopped_obj.get('reason') or 'stopped'}"
+        elif _is_queued_meta(meta):
+            deps = [str(d) for d in (meta.get("depends_on") or []) if str(d).strip()]
+            status = f"queued (waiting on: {', '.join(deps)})" if deps else "queued"
         elif exec_target != "local":
             status = f"active_remote:{exec_target}"
         else:
@@ -297,7 +308,11 @@ def build_bootstrap_digest(
             "model": str(meta.get("model") or ""),
             "execution_target": exec_target,
             "conversation_id": cid,
-            "link": f"conversation://{cid}" if exec_target == "local" and cid else None,
+            "link": (
+                f"conversation://{cid}"
+                if exec_target == "local" and cid and not _is_queued_meta(meta)
+                else None
+            ),
             "worktree_branch": str(meta.get("worktree_branch") or "") or None,
             "worktree_path": str(meta.get("worktree_path") or "") or None,
             "worktree_merged": wt_merged,
@@ -917,6 +932,7 @@ def compute_stats(
         "done_blocked": 0,
         "done_failed": 0,
         "stopped": 0,
+        "queued": 0,
         "running": 0,
     }
     by_mode: dict[str, int] = {}
@@ -974,6 +990,8 @@ def compute_stats(
             counts["stopped"] += 1
             ec = str(rec.get("error_class") or rec.get("reason") or "unknown")
             by_error_class[ec] = by_error_class.get(ec, 0) + 1
+        elif _is_queued_meta(meta):
+            counts["queued"] += 1
         else:
             counts["running"] += 1
 

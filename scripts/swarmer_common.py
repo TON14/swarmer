@@ -161,6 +161,12 @@ def coordinators_dir() -> Path:
     return d
 
 
+def chains_dir() -> Path:
+    d = state_root() / "chains"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def project_dir(pkey: str) -> Path:
     d = state_root() / "projects" / pkey
     d.mkdir(parents=True, exist_ok=True)
@@ -700,6 +706,8 @@ def classify_failure(
       - budget_limit
       - runtime_error
       - idle_no_report
+      - dependency_failed (chain-originated)
+      - dependency_merge_failed (chain-originated)
     """
     tr = (term_reason or "").strip().upper()
     if tr == "USER_CANCELED":

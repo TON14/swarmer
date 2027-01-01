@@ -24,6 +24,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 import post_compact_hook  # noqa: E402
 import stop_guard  # noqa: E402
 import swarmer  # noqa: E402
+import swarmer_chain  # noqa: E402
 import swarmer_common  # noqa: E402
 import swarmer_git  # noqa: E402
 import swarmer_ops  # noqa: E402
@@ -3320,7 +3321,7 @@ print(json.dumps({{"conversation_id": "rem-c2", "result": "ro check"}}))
     def test_ci_workflow_and_plugin_manifest_v13(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         plugin = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.3.1")
+        self.assertEqual(plugin["version"], "1.4.0")
 
         ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertNotIn("\t", ci_text)
@@ -4440,6 +4441,1531 @@ class TestSwarmerPostCompactHook(unittest.TestCase):
                 doc = swarmer.run_doctor(repo_root, cwd=self.workspace)
         checks = {c["name"]: c for c in doc["checks"]}
         self.assertEqual(checks["plugin_files"]["status"], "ok")
+
+
+class TestSwarmerChains(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state_dir = self.root / "state"
+        self.app_data = self.root / "appdata"
+        self.workspace = self.root / "ws"
+        self.workspace.mkdir(parents=True)
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "SWARMER_STATE_DIR": str(self.state_dir),
+                "SWARMER_NO_DETACH": "1",
+                "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
+                "ANTIGRAVITY_PROJECT_ID": "proj-chains",
+                "ANTIGRAVITY_CONVERSATION_ID": "coord-main-chain",
+                "ANTIGRAVITY_LS_ADDRESS": "localhost:9999",
+                "ANTIGRAVITY_CSRF_TOKEN": "test-token",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+
+    def tearDown(self) -> None:
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def _create_task(
+        self,
+        task_id: str,
+        conv_id: str,
+        *,
+        title: str | None = None,
+        extra_meta: dict | None = None,
+    ) -> Path:
+        tdir = self.state_dir / "tasks" / task_id
+        tdir.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "task_id": task_id,
+            "title": title or task_id,
+            "conversation_id": conv_id,
+            "execution_target": "local",
+            "project_id": "proj-chains",
+            "project_key": swarmer_common.project_key("proj-chains", str(self.workspace.resolve())),
+            "cwd": str(self.workspace.resolve()),
+            "mode": "single",
+            "access": "rw",
+            "model": "gemini-helium-xhigh",
+            "created_ts": time.time(),
+        }
+        if extra_meta:
+            meta.update(extra_meta)
+        swarmer.atomic_write_json(tdir / "meta.json", meta)
+        if conv_id:
+            swarmer.atomic_write_json(
+                self.state_dir / "by_conv" / f"{conv_id}.json",
+                {"task_id": task_id, "task_dir": str(tdir)},
+            )
+        return tdir
+
+    def _spawn_wt(self, title: str, conv_id: str, extra_args: list[str] | None = None) -> dict:
+        args = [
+            "spawn",
+            "--title",
+            title,
+            "--mode",
+            "single",
+            "--worktree",
+            "--cwd",
+            str(self.workspace),
+            "--brief",
+            f"Implement {title}",
+        ]
+        if extra_args:
+            args.extend(extra_args)
+        with mock.patch.object(
+            swarmer, "conversation_rpc", return_value={"conversation": {"id": conv_id}}
+        ):
+            rc, out, err = _run_cli(args)
+        self.assertEqual(rc, 0, msg=err)
+        return json.loads(out)
+
+    def _commit_and_complete(
+        self,
+        task_info: dict,
+        filename: str,
+        content: str,
+        *,
+        summary: str = "Done cleanly",
+        decisions: str = "Keep change minimal",
+    ) -> str:
+        wt_path = Path(task_info["worktree_path"])
+        (wt_path / filename).write_text(content, encoding="utf-8")
+        _git(wt_path, "add", filename)
+        _git(wt_path, "commit", "-m", f"add {filename}")
+        head_sha = _git(wt_path, "rev-parse", "HEAD")
+        tdir = self.state_dir / "tasks" / task_info["task_id"]
+        swarmer.atomic_write_json(
+            tdir / "DONE.json",
+            {
+                "schema_version": 1,
+                "task_id": task_info["task_id"],
+                "title": task_info.get("title", task_info["task_id"]),
+                "status": "ok",
+                "summary": summary,
+                "decisions": decisions,
+                "files_changed": [filename],
+                "attestation": {
+                    "base_sha": task_info["base_sha"],
+                    "head_sha": head_sha,
+                    "actual_files_changed": [filename],
+                },
+            },
+        )
+        swarmer.atomic_write_text(tdir / "report.md", f"{summary}\n")
+        return head_sha
+
+    def _write_spec(self, filename: str, spec: dict) -> Path:
+        p = self.root / filename
+        p.write_text(json.dumps(spec), encoding="utf-8")
+        return p
+
+    def test_spawn_depends_on_validation_and_deferred_launch(self) -> None:
+        _init_git_repo(self.workspace)
+
+        # 1. Unknown dependency -> exit 2, no RPC
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            rc_unk, _, err_unk = _run_cli(
+                [
+                    "spawn",
+                    "--title",
+                    "Downstream unknown",
+                    "--depends-on",
+                    "missing-task-1",
+                    "--cwd",
+                    str(self.workspace),
+                    "--brief",
+                    "Should fail validation",
+                ]
+            )
+            self.assertEqual(rc_unk, 2)
+            self.assertIn("unknown_dependency", err_unk)
+            rpc_mock.assert_not_called()
+
+        # 2. Already-failed dep under default cancel -> exit 4, no RPC
+        t_fail = self._create_task("t-dep-failed", "c-dep-failed", title="Failed upstream")
+        swarmer.atomic_write_json(
+            t_fail / "STOPPED.json",
+            {"error_class": "runtime_error", "reason": "boom"},
+        )
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            rc_af, _, err_af = _run_cli(
+                [
+                    "spawn",
+                    "--title",
+                    "Downstream failed dep",
+                    "--depends-on",
+                    "t-dep-failed",
+                    "--on-dep-failure",
+                    "cancel",
+                    "--cwd",
+                    str(self.workspace),
+                    "--brief",
+                    "Should refuse",
+                ]
+            )
+            self.assertEqual(rc_af, 4)
+            self.assertIn("dependency_already_failed", err_af)
+            rpc_mock.assert_not_called()
+
+        # 3. Valid running dep -> queued task with deferred launch (no worktree, base_sha, pulse.md, or RPC)
+        self._create_task("t-dep-live", "c-dep-live", title="Live upstream")
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            rc_q, out_q, err_q = _run_cli(
+                [
+                    "spawn",
+                    "--title",
+                    "Queued feature",
+                    "--mode",
+                    "single",
+                    "--worktree",
+                    "--depends-on",
+                    "t-dep-live,t-dep-live",
+                    "--auto-merge-deps",
+                    "--merge-strategy",
+                    "ff-only",
+                    "--cwd",
+                    str(self.workspace),
+                    "--brief",
+                    "Build on top of upstream.",
+                ]
+            )
+            self.assertEqual(rc_q, 0, msg=err_q)
+            rpc_mock.assert_not_called()
+
+        q_info = json.loads(out_q)
+        qid = q_info["task_id"]
+        self.assertEqual(q_info["status"], "queued")
+        self.assertEqual(q_info["depends_on"], ["t-dep-live"])
+        self.assertTrue(q_info["auto_merge_deps"])
+        self.assertEqual(q_info["merge_strategy"], "ff-only")
+
+        qdir = self.state_dir / "tasks" / qid
+        qmeta = swarmer.read_json(qdir / "meta.json")
+        self.assertTrue(swarmer_chain.is_task_queued(qmeta))
+        self.assertFalse(qmeta.get("worktree_path"))
+        self.assertFalse(qmeta.get("base_sha"))
+        self.assertFalse((qdir / "pulse.md").exists())
+        self.assertEqual(qmeta.get("conversation_id"), "")
+        self.assertEqual(_git(self.workspace, "worktree", "list", "--porcelain").count("worktree "), 1)
+
+        # 4. Recursion guard still blocks child session even with --depends-on
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "c-dep-live"}):
+            with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+                rc_rec, _, err_rec = _run_cli(
+                    [
+                        "spawn",
+                        "--title",
+                        "Nested queued",
+                        "--depends-on",
+                        "t-dep-live",
+                        "--cwd",
+                        str(self.workspace),
+                        "--brief",
+                        "nope",
+                    ]
+                )
+                self.assertEqual(rc_rec, 2)
+                self.assertIn("recursion_blocked", err_rec)
+                rpc_mock.assert_not_called()
+
+    def test_step_queued_task_lifecycle_auto_merge_context_and_same_id(self) -> None:
+        base_sha = _init_git_repo(self.workspace)
+        up = self._spawn_wt("Upstream API", "c-up-1")
+        up_id = up["task_id"]
+
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            rc_q, out_q, err_q = _run_cli(
+                [
+                    "spawn",
+                    "--title",
+                    "Downstream E2E",
+                    "--mode",
+                    "single",
+                    "--worktree",
+                    "--depends-on",
+                    up_id,
+                    "--auto-merge-deps",
+                    "--merge-strategy",
+                    "default",
+                    "--cwd",
+                    str(self.workspace),
+                    "--brief",
+                    "Write E2E tests for upstream API.",
+                ]
+            )
+            self.assertEqual(rc_q, 0, msg=err_q)
+            rpc_mock.assert_not_called()
+        down_id = json.loads(out_q)["task_id"]
+
+        # While upstream is still running -> waits without launching
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            wait_res = swarmer_chain.step_queued_task(down_id, spawn_fn=swarmer._execute_spawn)
+            self.assertEqual(wait_res["state"], "waiting")
+            self.assertEqual(wait_res["pending_dependencies"], [up_id])
+            rpc_mock.assert_not_called()
+
+        # Complete upstream cleanly with a commit
+        up_head = self._commit_and_complete(
+            up,
+            "api.py",
+            "def ping():\n    return 'pong'\n",
+            summary="Added ping endpoint.",
+            decisions="Return plain pong string.",
+        )
+
+        # Step downstream -> auto-merges upstream, injects context, creates worktree off NEW merged HEAD, same task_id
+        with mock.patch.object(
+            swarmer, "conversation_rpc", return_value={"conversation": {"id": "c-down-1"}}
+        ):
+            launch_res = swarmer_chain.step_queued_task(down_id, spawn_fn=swarmer._execute_spawn)
+
+        self.assertEqual(launch_res["state"], "launched")
+        self.assertEqual(launch_res["task_id"], down_id)
+        self.assertEqual(len(launch_res["merged_dependencies"]), 1)
+        self.assertTrue(launch_res["merged_dependencies"][0]["merged"])
+
+        new_main_head = _git(self.workspace, "rev-parse", "HEAD")
+        self.assertNotEqual(new_main_head, base_sha)
+        self.assertTrue((self.workspace / "api.py").exists())
+
+        up_meta = swarmer.read_json(self.state_dir / "tasks" / up_id / "meta.json")
+        self.assertEqual(up_meta.get("merged_commit"), new_main_head)
+        self.assertTrue(up_meta.get("merged_at"))
+        self.assertEqual(up_meta.get("merged_strategy"), "default")
+        self.assertTrue(up_meta.get("worktree_cleaned_at"))
+
+        down_dir = self.state_dir / "tasks" / down_id
+        down_meta = swarmer.read_json(down_dir / "meta.json")
+        self.assertFalse(swarmer_chain.is_task_queued(down_meta))
+        self.assertTrue(down_meta["launched"])
+        self.assertEqual(down_meta["task_id"], down_id)
+        self.assertEqual(down_meta["conversation_id"], "c-down-1")
+        self.assertEqual(down_meta["base_sha"], new_main_head)
+        self.assertTrue((down_dir / "pulse.md").exists())
+        down_wt = Path(down_meta["worktree_path"])
+        self.assertTrue((down_wt / "api.py").exists())
+        self.assertEqual(_git(down_wt, "rev-parse", "HEAD"), new_main_head)
+
+        brief_text = (down_dir / "brief.md").read_text(encoding="utf-8")
+        self.assertIn("## Upstream Dependency Results", brief_text)
+        self.assertIn(up_id, brief_text)
+        self.assertIn("Added ping endpoint.", brief_text)
+        self.assertIn("Return plain pong string.", brief_text)
+        self.assertIn("api.py", brief_text)
+        self.assertIn(up_head[:12], brief_text)
+        self.assertIn("Write E2E tests for upstream API.", brief_text)
+
+    def test_failure_propagation_cancel_cascade_and_run_with_context(self) -> None:
+        # 1. Three-step chain A -> B -> C with on_dep_failure=cancel
+        self._create_task("t-prop-a", "c-prop-a", title="Step A")
+        rc_b, out_b, _ = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Step B",
+                "--depends-on",
+                "t-prop-a",
+                "--on-dep-failure",
+                "cancel",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Step B work",
+            ]
+        )
+        self.assertEqual(rc_b, 0)
+        tid_b = json.loads(out_b)["task_id"]
+
+        rc_c, out_c, _ = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Step C",
+                "--depends-on",
+                tid_b,
+                "--on-dep-failure",
+                "cancel",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Step C work",
+            ]
+        )
+        self.assertEqual(rc_c, 0)
+        tid_c = json.loads(out_c)["task_id"]
+
+        # Fail A -> B stops with dependency_failed -> C cascades with dependency_failed
+        swarmer.atomic_write_json(
+            self.state_dir / "tasks" / "t-prop-a" / "STOPPED.json",
+            {"error_class": "runtime_error", "reason": "unit_tests_failed", "error": "assertion failed"},
+        )
+        spawn_spy = mock.Mock(return_value=0)
+        res_b = swarmer_chain.step_queued_task(tid_b, spawn_fn=spawn_spy)
+        self.assertEqual(res_b["state"], "stopped")
+        self.assertEqual(res_b["error_class"], "dependency_failed")
+        stopped_b = swarmer.read_json(self.state_dir / "tasks" / tid_b / "STOPPED.json")
+        self.assertEqual(stopped_b["error_class"], "dependency_failed")
+        self.assertEqual(stopped_b["failed_dependencies"][0]["task_id"], "t-prop-a")
+
+        res_c = swarmer_chain.step_queued_task(tid_c, spawn_fn=spawn_spy)
+        self.assertEqual(res_c["state"], "stopped")
+        self.assertEqual(res_c["error_class"], "dependency_failed")
+        stopped_c = swarmer.read_json(self.state_dir / "tasks" / tid_c / "STOPPED.json")
+        self.assertEqual(stopped_c["error_class"], "dependency_failed")
+        self.assertEqual(stopped_c["failed_dependencies"][0]["task_id"], tid_b)
+        spawn_spy.assert_not_called()
+
+        # 2. Under --on-dep-failure run, downstream STILL launches with failure context injected
+        rc_r, out_r, err_r = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Fallback reporter",
+                "--mode",
+                "single",
+                "--depends-on",
+                "t-prop-a",
+                "--on-dep-failure",
+                "run",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Summarize what broke.",
+            ]
+        )
+        self.assertEqual(rc_r, 0, msg=err_r)
+        tid_r = json.loads(out_r)["task_id"]
+
+        with mock.patch.object(
+            swarmer, "conversation_rpc", return_value={"conversation": {"id": "c-prop-r"}}
+        ):
+            res_r = swarmer_chain.step_queued_task(tid_r, spawn_fn=swarmer._execute_spawn)
+        self.assertEqual(res_r["state"], "launched")
+        brief_r = (self.state_dir / "tasks" / tid_r / "brief.md").read_text(encoding="utf-8")
+        self.assertIn("## Upstream Dependency Results", brief_r)
+        self.assertIn("stopped:runtime_error", brief_r)
+        self.assertIn("unit_tests_failed", brief_r)
+        self.assertIn("assertion failed", brief_r)
+        self.assertIn("Summarize what broke.", brief_r)
+
+    def test_auto_merge_conflict_aborts_cleanly_and_stops_downstream(self) -> None:
+        _init_git_repo(self.workspace)
+        up = self._spawn_wt("Conflicting change", "c-conf-1")
+        self._commit_and_complete(up, "README.md", "# branch version\n", summary="Edited README on branch.")
+
+        # Diverge main on the exact same line so merge conflicts
+        (self.workspace / "README.md").write_text("# main version\n", encoding="utf-8")
+        _git(self.workspace, "add", "README.md")
+        _git(self.workspace, "commit", "-m", "diverge README on main")
+        main_sha_before = _git(self.workspace, "rev-parse", "HEAD")
+
+        rc_q, out_q, err_q = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Blocked downstream",
+                "--mode",
+                "single",
+                "--depends-on",
+                up["task_id"],
+                "--auto-merge-deps",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Should never launch.",
+            ]
+        )
+        self.assertEqual(rc_q, 0, msg=err_q)
+        down_id = json.loads(out_q)["task_id"]
+
+        spawn_spy = mock.Mock(return_value=0)
+        res = swarmer_chain.step_queued_task(down_id, spawn_fn=spawn_spy)
+        self.assertEqual(res["state"], "stopped")
+        self.assertEqual(res["error_class"], "dependency_merge_failed")
+        spawn_spy.assert_not_called()
+
+        stopped = swarmer.read_json(self.state_dir / "tasks" / down_id / "STOPPED.json")
+        self.assertEqual(stopped["error_class"], "dependency_merge_failed")
+        self.assertEqual(stopped["failed_dependency"], up["task_id"])
+
+        # Main repo must be completely clean with merge aborted and HEAD unchanged
+        self.assertEqual(_git(self.workspace, "rev-parse", "HEAD"), main_sha_before)
+        self.assertEqual(_git(self.workspace, "status", "--porcelain"), "")
+        self.assertFalse((self.workspace / ".git" / "MERGE_HEAD").exists())
+
+    def test_launch_lock_queued_cancel_and_wait_transitions_and_dead_watcher(self) -> None:
+        self._create_task("t-lk-up", "c-lk-up", title="Upstream")
+        swarmer.atomic_write_json(
+            self.state_dir / "tasks" / "t-lk-up" / "DONE.json",
+            {"schema_version": 1, "status": "ok", "summary": "ready"},
+        )
+
+        # 1. Atomic .launch.lock prevents double-launch
+        rc_q, out_q, _ = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Lock target",
+                "--depends-on",
+                "t-lk-up",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Run once",
+            ]
+        )
+        self.assertEqual(rc_q, 0)
+        qid = json.loads(out_q)["task_id"]
+        qdir = self.state_dir / "tasks" / qid
+        lock_path = qdir / ".launch.lock"
+        self.assertTrue(swarmer_chain.acquire_file_lock(lock_path, stale_seconds=0.0))
+        self.assertFalse(swarmer_chain.acquire_file_lock(lock_path, stale_seconds=0.0))
+        spawn_spy = mock.Mock(return_value=0)
+        busy_res = swarmer_chain.step_queued_task(qid, spawn_fn=spawn_spy)
+        self.assertEqual(busy_res["state"], "lock_busy")
+        spawn_spy.assert_not_called()
+        swarmer_chain.release_file_lock(lock_path)
+
+        # 2. cancel on queued task prevents launch and does NOT call ConversationService RPC
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            rc_c, out_c, err_c = _run_cli(["cancel", qid, "--reason", "not needed"])
+            self.assertEqual(rc_c, 0, msg=err_c)
+            rpc_mock.assert_not_called()
+        c_data = json.loads(out_c)
+        self.assertTrue(c_data["ok"])
+        self.assertTrue(c_data["queued"])
+        self.assertEqual(swarmer.read_json(qdir / "STOPPED.json")["error_class"], "cancelled")
+
+        after_cancel = swarmer_chain.step_queued_task(qid, spawn_fn=spawn_spy)
+        self.assertEqual(after_cancel["state"], "cancelled")
+        spawn_spy.assert_not_called()
+
+        # 3. wait on queued task handles transition queued -> launched -> done
+        rc_w, out_w, _ = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Wait transition",
+                "--depends-on",
+                "t-lk-up",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Transition test",
+            ]
+        )
+        self.assertEqual(rc_w, 0)
+        wid = json.loads(out_w)["task_id"]
+        wdir = self.state_dir / "tasks" / wid
+        ticks = {"n": 0}
+
+        def fake_sleep(_sec: float) -> None:
+            ticks["n"] += 1
+            if ticks["n"] == 1:
+                meta = swarmer.read_json(wdir / "meta.json")
+                meta["queued"] = False
+                meta["launched"] = True
+                meta["conversation_id"] = "c-wait-live"
+                meta["state"] = "active"
+                swarmer.atomic_write_json(wdir / "meta.json", meta)
+            elif ticks["n"] == 2:
+                swarmer.atomic_write_json(
+                    wdir / "DONE.json",
+                    {"schema_version": 1, "status": "ok", "summary": "TRANSITION_OK"},
+                )
+                swarmer.atomic_write_text(wdir / "report.md", "TRANSITION_OK\n")
+
+        def fake_rpc(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_RUNNING"}}
+            return {"conversations": []}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc):
+            with mock.patch("time.sleep", side_effect=fake_sleep):
+                rc_wt, out_wt, err_wt = _run_cli(["wait", wid, "--poll", "1"])
+        self.assertEqual(rc_wt, 0, msg=err_wt)
+        self.assertIn("TRANSITION_OK", out_wt)
+        self.assertGreaterEqual(ticks["n"], 2)
+
+        # 4. wait detects dead watcher_pid -> writes STOPPED.json (chain_runner_exited), returns 4
+        rc_d, out_d, _ = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Dead watcher",
+                "--depends-on",
+                "t-lk-up",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Watcher dies",
+            ]
+        )
+        self.assertEqual(rc_d, 0)
+        did = json.loads(out_d)["task_id"]
+        ddir = self.state_dir / "tasks" / did
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(timeout=5)
+        dmeta = swarmer.read_json(ddir / "meta.json")
+        dmeta["watcher_pid"] = dead_proc.pid
+        swarmer.atomic_write_json(ddir / "meta.json", dmeta)
+
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            rc_dw, out_dw, err_dw = _run_cli(["wait", did, "--poll", "1"])
+            rpc_mock.assert_not_called()
+        self.assertEqual(rc_dw, 4)
+        self.assertIn("chain_runner_exited", out_dw + err_dw)
+        dstopped = swarmer.read_json(ddir / "STOPPED.json")
+        self.assertEqual(dstopped["reason"], "chain_runner_exited")
+
+    def test_chain_run_dry_run_dag_validation_and_cycles(self) -> None:
+        # 1. 2-layer fan-in: [api, ui] -> e2e
+        p_2l = self._write_spec(
+            "dag2.json",
+            {
+                "name": "two-layer",
+                "steps": [
+                    {"id": "api", "title": "API", "brief": "Build API"},
+                    {"id": "ui", "title": "UI", "brief": "Build UI"},
+                    {"id": "e2e", "title": "E2E", "brief": "Run E2E", "depends_on": ["api", "ui"]},
+                ],
+            },
+        )
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            rc, out, err = _run_cli(["chain", "run", str(p_2l), "--dry-run"])
+            rpc_mock.assert_not_called()
+        self.assertEqual(rc, 0, msg=err)
+        d2 = json.loads(out)
+        self.assertTrue(d2["valid"])
+        self.assertEqual(d2["layers"], [["api", "ui"], ["e2e"]])
+
+        # 2. 3-layer diamond: root -> [api, ui] -> e2e
+        p_3l = self._write_spec(
+            "dag3.json",
+            {
+                "name": "diamond",
+                "steps": [
+                    {"id": "root", "title": "Root", "brief": "Schema"},
+                    {"id": "api", "title": "API", "brief": "Build API", "depends_on": ["root"]},
+                    {"id": "ui", "title": "UI", "brief": "Build UI", "depends_on": ["root"]},
+                    {"id": "e2e", "title": "E2E", "brief": "Run E2E", "depends_on": ["api", "ui"]},
+                ],
+            },
+        )
+        rc3, out3, err3 = _run_cli(["chain", "run", str(p_3l), "--dry-run"])
+        self.assertEqual(rc3, 0, msg=err3)
+        self.assertEqual(json.loads(out3)["layers"], [["root"], ["api", "ui"], ["e2e"]])
+
+        # 3. Cycles (A -> B -> A and self-loop A -> A) -> exit 2
+        p_cyc = self._write_spec(
+            "cycle2.json",
+            {
+                "name": "cyc2",
+                "steps": [
+                    {"id": "a", "title": "A", "brief": "A", "depends_on": ["b"]},
+                    {"id": "b", "title": "B", "brief": "B", "depends_on": ["a"]},
+                ],
+            },
+        )
+        rc_c2, _, err_c2 = _run_cli(["chain", "run", str(p_cyc), "--dry-run"])
+        self.assertEqual(rc_c2, 2)
+        self.assertIn("dependency_cycle", err_c2)
+
+        p_self = self._write_spec(
+            "self.json",
+            {
+                "name": "self",
+                "steps": [{"id": "a", "title": "A", "brief": "A", "depends_on": ["a"]}],
+            },
+        )
+        rc_cs, _, err_cs = _run_cli(["chain", "run", str(p_self), "--dry-run"])
+        self.assertEqual(rc_cs, 2)
+        self.assertIn("dependency_cycle", err_cs)
+
+        # 4. Unknown dep / missing brief / bad step ID -> exit 2
+        bad_specs = [
+            (
+                "unk.json",
+                {"name": "unk", "steps": [{"id": "a", "title": "A", "brief": "A", "depends_on": ["ghost"]}]},
+                "unknown_dependency",
+            ),
+            (
+                "nobrief.json",
+                {"name": "nb", "steps": [{"id": "a", "title": "A", "brief": "   "}]},
+                "missing_brief",
+            ),
+            (
+                "badid.json",
+                {"name": "bi", "steps": [{"id": "../bad!", "title": "A", "brief": "A"}]},
+                "invalid_step_id",
+            ),
+        ]
+        for fname, spec, expected_err in bad_specs:
+            bp = self._write_spec(fname, spec)
+            rc_b, _, err_b = _run_cli(["chain", "run", str(bp), "--dry-run"])
+            self.assertEqual(rc_b, 2, msg=fname)
+            self.assertIn(expected_err, err_b, msg=fname)
+
+    def test_chain_end_to_end_run_status_list_wait_and_cancel(self) -> None:
+        _init_git_repo(self.workspace)
+        spec_path = self._write_spec(
+            "e2e.json",
+            {
+                "name": "e2e-pipeline",
+                "defaults": {"mode": "single", "worktree": True},
+                "steps": [
+                    {"id": "api", "title": "API", "brief": "Add api module"},
+                    {"id": "tests", "title": "Tests", "brief": "Add tests", "depends_on": ["api"]},
+                ],
+            },
+        )
+
+        # 1. Start chain run (Layer 0 launched immediately, Layer 1 queued)
+        with mock.patch.object(
+            swarmer, "conversation_rpc", return_value={"conversation": {"id": "c-e2e-api"}}
+        ):
+            rc_run, out_run, err_run = _run_cli(
+                [
+                    "chain",
+                    "run",
+                    str(spec_path),
+                    "--auto-merge",
+                    "--merge-strategy",
+                    "default",
+                    "--cwd",
+                    str(self.workspace),
+                ]
+            )
+        self.assertEqual(rc_run, 0, msg=err_run)
+        run_info = json.loads(out_run)
+        chain_id = run_info["chain_id"]
+        api_tid = run_info["tasks"]["api"]
+        tests_tid = run_info["tasks"]["tests"]
+        self.assertEqual(run_info["layers"], [["api"], ["tests"]])
+        self.assertEqual(run_info["launched"], [api_tid])
+        self.assertEqual(run_info["queued"], [tests_tid])
+
+        # 2. chain status & chain list show the chain cleanly
+        with mock.patch.object(
+            swarmer,
+            "conversation_rpc",
+            return_value={"state": {"runState": "RUN_STATE_RUNNING"}, "conversations": []},
+        ):
+            rc_st, out_st, err_st = _run_cli(["chain", "status", chain_id])
+        self.assertEqual(rc_st, 0, msg=err_st)
+        st_obj = json.loads(out_st)
+        self.assertEqual(st_obj["state"], "running")
+        self.assertEqual(st_obj["counts"]["queued"], 1)
+        self.assertEqual(st_obj["counts"]["running"], 1)
+
+        rc_ls, out_ls, err_ls = _run_cli(["chain", "list", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_ls, 0, msg=err_ls)
+        chains_list = json.loads(out_ls)["chains"]
+        self.assertTrue(any(c["chain_id"] == chain_id for c in chains_list))
+
+        # 3. Complete api -> deterministically step tests -> complete tests -> chain wait returns 0
+        api_meta = swarmer.read_json(self.state_dir / "tasks" / api_tid / "meta.json")
+        self._commit_and_complete(api_meta, "svc.py", "VAL = 42\n", summary="Added svc.py")
+
+        with mock.patch.object(
+            swarmer, "conversation_rpc", return_value={"conversation": {"id": "c-e2e-tests"}}
+        ):
+            step_res = swarmer_chain.step_queued_task(tests_tid, spawn_fn=swarmer._execute_spawn)
+        self.assertEqual(step_res["state"], "launched")
+        self.assertTrue((self.workspace / "svc.py").exists())
+
+        tests_meta = swarmer.read_json(self.state_dir / "tasks" / tests_tid / "meta.json")
+        self._commit_and_complete(tests_meta, "test_svc.py", "assert True\n", summary="Added test_svc.py")
+
+        with mock.patch.object(
+            swarmer,
+            "conversation_rpc",
+            return_value={"state": {"runState": "RUN_STATE_IDLE"}, "conversations": []},
+        ):
+            rc_cw, out_cw, err_cw = _run_cli(["chain", "wait", chain_id, "--poll", "1"])
+        self.assertEqual(rc_cw, 0, msg=err_cw)
+        self.assertIn("done:ok", out_cw)
+        self.assertIn("Added svc.py", out_cw)
+        self.assertIn("Added test_svc.py", out_cw)
+
+        # 4. chain cancel cancels queued steps FIRST, then running steps
+        spec2 = self._write_spec(
+            "cancel_chain.json",
+            {
+                "name": "cancel-me",
+                "defaults": {"mode": "single"},
+                "steps": [
+                    {"id": "s1", "title": "S1", "brief": "Step 1"},
+                    {"id": "s2", "title": "S2", "brief": "Step 2", "depends_on": ["s1"]},
+                ],
+            },
+        )
+        with mock.patch.object(
+            swarmer, "conversation_rpc", return_value={"conversation": {"id": "c-cancel-s1"}}
+        ):
+            rc_r2, out_r2, _ = _run_cli(["chain", "run", str(spec2), "--cwd", str(self.workspace)])
+        self.assertEqual(rc_r2, 0)
+        run2 = json.loads(out_r2)
+        c2_id = run2["chain_id"]
+        s1_tid = run2["tasks"]["s1"]
+        s2_tid = run2["tasks"]["s2"]
+
+        def fake_cancel_rpc(method: str, body: dict) -> dict:
+            if method == "ListConversations":
+                return {"conversations": []}
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_IDLE"}}
+            return {}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_cancel_rpc):
+            rc_cc, out_cc, err_cc = _run_cli(["chain", "cancel", c2_id, "--reason", "abort pipeline"])
+        self.assertEqual(rc_cc, 0, msg=err_cc)
+        cc_data = json.loads(out_cc)
+        self.assertEqual(cc_data["cancelled_queued"], [s2_tid])
+        self.assertEqual(cc_data["cancelled_running"], [s1_tid])
+        self.assertEqual([r["phase"] for r in cc_data["results"]], ["queued", "running"])
+        self.assertEqual(swarmer.read_json(self.state_dir / "tasks" / s2_tid / "STOPPED.json")["error_class"], "cancelled")
+        self.assertEqual(swarmer.read_json(self.state_dir / "tasks" / s1_tid / "STOPPED.json")["error_class"], "cancelled")
+
+    def test_status_inspect_stats_and_offline_bootstrap_render_queued_without_rpc(self) -> None:
+        self._create_task("t-obs-up", "c-obs-up", title="Upstream")
+        rc_q, out_q, err_q = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Queued observer",
+                "--depends-on",
+                "t-obs-up",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Waiting task",
+            ]
+        )
+        self.assertEqual(rc_q, 0, msg=err_q)
+        qid = json.loads(out_q)["task_id"]
+
+        # 1. status (only call RPC for t-obs-up? Wait: mock RPC to verify NEVER called for queued task!)
+        swarmer.atomic_write_json(
+            self.state_dir / "tasks" / "t-obs-up" / "DONE.json",
+            {"schema_version": 1, "status": "ok", "summary": "done"},
+        )
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            rc_s, out_s, err_s = _run_cli(["status", "--cwd", str(self.workspace)])
+            self.assertEqual(rc_s, 0, msg=err_s)
+            rpc_mock.assert_not_called()
+        st_tasks = {t["task_id"]: t for t in json.loads(out_s)["tasks"]}
+        self.assertIn("queued", st_tasks[qid]["state"])
+        self.assertIn("t-obs-up", st_tasks[qid]["state"])
+        self.assertIsNone(st_tasks[qid]["link"])
+
+        # 2. inspect renders queued task without RPC
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            rc_i, out_i, err_i = _run_cli(["inspect", qid])
+            self.assertEqual(rc_i, 0, msg=err_i)
+            rpc_mock.assert_not_called()
+        insp = json.loads(out_i)
+        self.assertEqual(insp["live"]["state"], "queued")
+        self.assertEqual(insp["live"]["depends_on"], ["t-obs-up"])
+        self.assertIsNone(insp["link"])
+        self.assertEqual(insp["tokens"], {})
+
+        # 3. stats counts queued separately from running and preserves success_rate_pct denominator
+        rc_st, out_st, err_st = _run_cli(["stats", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_st, 0, msg=err_st)
+        stats = json.loads(out_st)
+        self.assertEqual(stats["queued"], 1)
+        self.assertEqual(stats["running"], 0)
+        self.assertEqual(stats["done_ok"], 1)
+        self.assertEqual(stats["success_rate_pct"], 100.0)
+
+        # 4. offline build_bootstrap_digest(offline=True) renders queued task without RPC
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            digest = swarmer_ops.build_bootstrap_digest(
+                self.workspace,
+                project_id="proj-chains",
+                offline=True,
+            )
+            rpc_mock.assert_not_called()
+        active_by_id = {t["task_id"]: t for t in digest["active_tasks"]}
+        self.assertIn(qid, active_by_id)
+        self.assertIn("queued", active_by_id[qid]["status"])
+        self.assertIn("t-obs-up", active_by_id[qid]["status"])
+        self.assertIsNone(active_by_id[qid]["link"])
+
+    def test_429_cooldown_wait_single_retry_and_cancel_during_sleep(self) -> None:
+        self._create_task("t-429-up", "c-429-up", title="Upstream")
+        swarmer.atomic_write_json(
+            self.state_dir / "tasks" / "t-429-up" / "DONE.json",
+            {"schema_version": 1, "status": "ok", "summary": "ok"},
+        )
+
+        # Case A: exit 8 -> sleeps remaining_seconds -> single retry succeeds
+        rc_q, out_q, _ = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Retry once",
+                "--depends-on",
+                "t-429-up",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Handle 429",
+            ]
+        )
+        self.assertEqual(rc_q, 0)
+        qid = json.loads(out_q)["task_id"]
+
+        calls = {"n": 0}
+        sleeps: list[float] = []
+
+        def flaky_spawn(**_kwargs) -> int:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                sys.stderr.write(json.dumps({"error": "model_in_cooldown", "cooldown": {"remaining_seconds": 5}}))
+                return 8
+            return 0
+
+        res = swarmer_chain.step_queued_task(
+            qid,
+            spawn_fn=flaky_spawn,
+            sleep_fn=lambda s: sleeps.append(s),
+        )
+        self.assertEqual(res["state"], "launched")
+        self.assertEqual(calls["n"], 2)
+        self.assertAlmostEqual(sum(sleeps), 5.0)
+        self.assertTrue(all(s <= 2.0 for s in sleeps))
+
+        # Case B: retry STILL returns 8 -> stops with quota_429 after exactly 2 attempts
+        rc_q2, out_q2, _ = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Still 429",
+                "--depends-on",
+                "t-429-up",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Fail on second 429",
+            ]
+        )
+        self.assertEqual(rc_q2, 0)
+        qid2 = json.loads(out_q2)["task_id"]
+        calls2 = {"n": 0}
+
+        def always_429(**_kwargs) -> int:
+            calls2["n"] += 1
+            sys.stderr.write(json.dumps({"error": "model_in_cooldown", "cooldown": {"remaining_seconds": 3}}))
+            return 8
+
+        res2 = swarmer_chain.step_queued_task(qid2, spawn_fn=always_429, sleep_fn=lambda _s: None)
+        self.assertEqual(res2["state"], "stopped")
+        self.assertEqual(res2["error_class"], "quota_429")
+        self.assertEqual(calls2["n"], 2)
+
+        # Case C: cancel written during cooldown sleep stops before retry
+        rc_q3, out_q3, _ = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Cancel during sleep",
+                "--depends-on",
+                "t-429-up",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Cancel mid-cooldown",
+            ]
+        )
+        self.assertEqual(rc_q3, 0)
+        qid3 = json.loads(out_q3)["task_id"]
+        qdir3 = self.state_dir / "tasks" / qid3
+        calls3 = {"n": 0}
+
+        def spawn_then_cancel(**_kwargs) -> int:
+            calls3["n"] += 1
+            sys.stderr.write(json.dumps({"error": "model_in_cooldown", "cooldown": {"remaining_seconds": 6}}))
+            return 8
+
+        def cancel_on_sleep(_s: float) -> None:
+            swarmer.atomic_write_json(
+                qdir3 / "STOPPED.json",
+                {"error_class": "cancelled", "reason": "user_cancelled"},
+            )
+
+        res3 = swarmer_chain.step_queued_task(qid3, spawn_fn=spawn_then_cancel, sleep_fn=cancel_on_sleep)
+        self.assertEqual(res3["state"], "cancelled")
+        self.assertEqual(calls3["n"], 1)
+
+    def test_per_repo_merge_lock_deduplicates_fan_out_siblings(self) -> None:
+        import threading
+
+        _init_git_repo(self.workspace)
+        up = self._spawn_wt("Shared root", "c-fan-root")
+        up_id = up["task_id"]
+        self._commit_and_complete(up, "shared.txt", "shared=1\n", summary="Shared change")
+
+        rc_a, out_a, _ = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Sibling A",
+                "--depends-on",
+                up_id,
+                "--auto-merge-deps",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Sibling A work",
+            ]
+        )
+        rc_b, out_b, _ = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Sibling B",
+                "--depends-on",
+                up_id,
+                "--auto-merge-deps",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Sibling B work",
+            ]
+        )
+        self.assertEqual(rc_a, 0)
+        self.assertEqual(rc_b, 0)
+        tid_a = json.loads(out_a)["task_id"]
+        tid_b = json.loads(out_b)["task_id"]
+
+        merge_calls = {"n": 0}
+        merge_lock = threading.Lock()
+        barrier = threading.Barrier(2)
+        results: dict[str, dict] = {}
+
+        def counting_merge(*args, **kwargs):
+            with merge_lock:
+                merge_calls["n"] += 1
+            time.sleep(0.05)
+            return swarmer_git.merge_worktree(*args, **kwargs)
+
+        def run_sibling(tid: str) -> None:
+            barrier.wait(timeout=5)
+            results[tid] = swarmer_chain.step_queued_task(
+                tid,
+                spawn_fn=lambda **_kw: 0,
+                merge_fn=counting_merge,
+            )
+
+        t1 = threading.Thread(target=run_sibling, args=(tid_a,))
+        t2 = threading.Thread(target=run_sibling, args=(tid_b,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+        self.assertEqual(results[tid_a]["state"], "launched")
+        self.assertEqual(results[tid_b]["state"], "launched")
+        self.assertEqual(merge_calls["n"], 1)
+        merged_flags = sorted(
+            [
+                bool(results[tid_a]["merged_dependencies"][0]["merged"]),
+                bool(results[tid_b]["merged_dependencies"][0]["merged"]),
+            ]
+        )
+        self.assertEqual(merged_flags, [False, True])
+        self.assertEqual(
+            results[tid_a]["merged_dependencies"][0]["merged_commit"],
+            results[tid_b]["merged_dependencies"][0]["merged_commit"],
+        )
+
+    def test_cancel_during_merge_lock_stale_recovery_and_fresh_lock_ts(self) -> None:
+        import threading
+
+        _init_git_repo(self.workspace)
+        up = self._spawn_wt("Lock race root", "c-mlr-up")
+        up_id = up["task_id"]
+        self._commit_and_complete(up, "race.txt", "v1\n", summary="Root ready")
+        main_sha_before = _git(self.workspace, "rev-parse", "HEAD")
+
+        rc_q, out_q, err_q = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Cancel while waiting mlock",
+                "--depends-on",
+                up_id,
+                "--auto-merge-deps",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Wait on merge lock",
+            ]
+        )
+        self.assertEqual(rc_q, 0, msg=err_q)
+        qid = json.loads(out_q)["task_id"]
+        qdir = self.state_dir / "tasks" / qid
+
+        # 1. Hold per-repo merge lock, start step_queued_task, cancel downstream while waiting, release
+        mlock = swarmer_chain.merge_lock_path(self.workspace)
+        self.assertTrue(swarmer_chain.acquire_file_lock(mlock, stale_seconds=300.0))
+        merge_spy = mock.Mock(side_effect=swarmer_git.merge_worktree)
+        spawn_spy = mock.Mock(return_value=0)
+        holder: dict[str, dict] = {}
+
+        def _worker() -> None:
+            holder["res"] = swarmer_chain.step_queued_task(
+                qid,
+                spawn_fn=spawn_spy,
+                merge_fn=merge_spy,
+            )
+
+        th = threading.Thread(target=_worker)
+        th.start()
+        time.sleep(0.15)
+        swarmer.atomic_write_json(
+            qdir / "STOPPED.json",
+            {"error_class": "cancelled", "reason": "cancelled_during_merge_wait"},
+        )
+        swarmer_chain.release_file_lock(mlock)
+        th.join(timeout=5)
+        self.assertFalse(th.is_alive())
+        self.assertEqual(holder["res"]["state"], "cancelled")
+        merge_spy.assert_not_called()
+        spawn_spy.assert_not_called()
+        self.assertEqual(_git(self.workspace, "rev-parse", "HEAD"), main_sha_before)
+
+        # 2. Stale lock recovery: dead PID and expired age
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(timeout=5)
+        stale_pid_lock = self.state_dir / "locks" / "stale-pid.lock"
+        swarmer.atomic_write_json(
+            stale_pid_lock,
+            {"pid": dead_proc.pid, "created_ts": time.time()},
+        )
+        self.assertTrue(
+            swarmer_chain.acquire_file_lock(stale_pid_lock, stale_seconds=300.0, wait_seconds=0.5)
+        )
+        swarmer_chain.release_file_lock(stale_pid_lock)
+
+        stale_age_lock = self.state_dir / "locks" / "stale-age.lock"
+        swarmer.atomic_write_json(
+            stale_age_lock,
+            {"pid": os.getpid(), "created_ts": time.time() - 600.0},
+        )
+        self.assertTrue(
+            swarmer_chain.acquire_file_lock(stale_age_lock, stale_seconds=60.0, wait_seconds=0.5)
+        )
+        swarmer_chain.release_file_lock(stale_age_lock)
+
+        # 3. Fresh created_ts stamped AFTER acquiring waited lock (not before wait loop)
+        wait_lock = self.state_dir / "locks" / "fresh-ts.lock"
+        self.assertTrue(swarmer_chain.acquire_file_lock(wait_lock, stale_seconds=300.0))
+
+        def _release_later() -> None:
+            time.sleep(0.25)
+            swarmer_chain.release_file_lock(wait_lock)
+
+        t_rel = threading.Thread(target=_release_later)
+        wait_started = time.time()
+        t_rel.start()
+        acquired = swarmer_chain.acquire_file_lock(
+            wait_lock, stale_seconds=300.0, wait_seconds=2.0, poll=0.02
+        )
+        t_rel.join(timeout=5)
+        self.assertTrue(acquired)
+        lock_data = swarmer.read_json(wait_lock)
+        self.assertGreaterEqual(lock_data["created_ts"], wait_started + 0.2)
+        swarmer_chain.release_file_lock(wait_lock)
+
+    def test_layer0_launch_failure_status_wait_and_chain_wait_including_remote(self) -> None:
+        # 1. Local Layer-0 launch failure populates model and does not crash status/wait/chain wait
+        res_local, rc_local = swarmer_chain.execute_chain_run(
+            {
+                "name": "fail-local-l0",
+                "steps": [{"id": "s0", "title": "Fail L0", "mode": "single", "brief": "Boom"}],
+            },
+            cwd=str(self.workspace),
+            project_id="proj-chains",
+            start_watcher=False,
+            spawn_fn=lambda **_kw: 6,
+        )
+        self.assertEqual(rc_local, 4)
+        local_cid = res_local["chain_id"]
+        local_tid = res_local["tasks"]["s0"]
+        local_meta = swarmer.read_json(self.state_dir / "tasks" / local_tid / "meta.json")
+        self.assertTrue(local_meta.get("model"))
+
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            rc_st, out_st, err_st = _run_cli(["status", "--cwd", str(self.workspace)])
+            self.assertEqual(rc_st, 0, msg=err_st)
+            rpc_mock.assert_not_called()
+            rc_w, out_w, err_w = _run_cli(["wait", local_tid, "--poll", "1"])
+            self.assertEqual(rc_w, 4, msg=err_w)
+            self.assertIn("chain_launch_failed", out_w + err_w)
+            rc_cw, out_cw, err_cw = _run_cli(["chain", "wait", local_cid, "--poll", "1"])
+            self.assertEqual(rc_cw, 4, msg=err_cw)
+            self.assertIn("failed", out_cw)
+            rpc_mock.assert_not_called()
+
+        # 2. Failed remote Layer-0 task (missing target, empty cid) does not crash status/inspect/wait/chain wait
+        res_rem, rc_rem = swarmer_chain.execute_chain_run(
+            {
+                "name": "fail-remote-l0",
+                "steps": [
+                    {
+                        "id": "r0",
+                        "title": "Remote L0",
+                        "mode": "single",
+                        "execution_target": "missing-remote",
+                        "brief": "Remote boom",
+                    }
+                ],
+            },
+            cwd=str(self.workspace),
+            project_id="proj-chains",
+            start_watcher=False,
+            spawn_fn=lambda **_kw: 2,
+        )
+        self.assertEqual(rc_rem, 4)
+        rem_cid = res_rem["chain_id"]
+        rem_tid = res_rem["tasks"]["r0"]
+
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock, mock.patch.object(
+            swarmer_remote, "_ssh_python"
+        ) as ssh_mock:
+            rc_st2, _, err_st2 = _run_cli(["status", "--cwd", str(self.workspace)])
+            self.assertEqual(rc_st2, 0, msg=err_st2)
+            rc_i2, out_i2, err_i2 = _run_cli(["inspect", rem_tid])
+            self.assertEqual(rc_i2, 0, msg=err_i2)
+            self.assertNotEqual(json.loads(out_i2)["live"]["state"], "queued")
+            rc_w2, out_w2, err_w2 = _run_cli(["wait", rem_tid, "--poll", "1"])
+            self.assertEqual(rc_w2, 4, msg=err_w2)
+            self.assertIn("chain_launch_failed", out_w2 + err_w2)
+            rc_cw2, out_cw2, err_cw2 = _run_cli(["chain", "wait", rem_cid, "--poll", "1"])
+            self.assertEqual(rc_cw2, 4, msg=err_cw2)
+            self.assertIn("failed", out_cw2)
+            rpc_mock.assert_not_called()
+            ssh_mock.assert_not_called()
+
+    def test_stopped_queued_inspect_remote_queued_cancel_and_chain_cancel_failure(self) -> None:
+        self._create_task("t-sq-up", "c-sq-up", title="Upstream")
+        rc_q, out_q, _ = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Queued stopped inspect",
+                "--depends-on",
+                "t-sq-up",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Inspect me",
+            ]
+        )
+        self.assertEqual(rc_q, 0)
+        qid = json.loads(out_q)["task_id"]
+        qdir = self.state_dir / "tasks" / qid
+
+        # 1. STOPPED.json present while meta.json still has queued=True, launched=False, conversation_id=""
+        swarmer.atomic_write_json(
+            qdir / "STOPPED.json",
+            {"error_class": "dependency_failed", "reason": "upstream_failed"},
+        )
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            rc_i, out_i, err_i = _run_cli(["inspect", qid])
+            self.assertEqual(rc_i, 0, msg=err_i)
+            rpc_mock.assert_not_called()
+        self.assertNotEqual(json.loads(out_i)["live"]["state"], "queued")
+
+        # 2. Cancel on a queued remote task preserves execution_target with zero RPC/SSH
+        rem_qid = "t-queued-rem-1"
+        rem_dir = self.state_dir / "tasks" / rem_qid
+        rem_dir.mkdir(parents=True, exist_ok=True)
+        swarmer.atomic_write_json(
+            rem_dir / "meta.json",
+            {
+                "task_id": rem_qid,
+                "title": "Queued remote",
+                "state": "queued",
+                "queued": True,
+                "launched": False,
+                "conversation_id": "",
+                "execution_target": "cloud-qa",
+                "project_id": "proj-chains",
+                "project_key": swarmer_common.project_key("proj-chains", str(self.workspace.resolve())),
+                "cwd": str(self.workspace.resolve()),
+                "mode": "single",
+                "access": "rw",
+                "model": "gemini-helium-xhigh",
+                "depends_on": ["t-sq-up"],
+                "watcher_pid": 0,
+                "created_ts": time.time(),
+            },
+        )
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock, mock.patch.object(
+            swarmer_remote, "_ssh_python"
+        ) as ssh_mock:
+            rc_c, out_c, err_c = _run_cli(["cancel", rem_qid, "--reason", "stop remote queue"])
+            self.assertEqual(rc_c, 0, msg=err_c)
+            rpc_mock.assert_not_called()
+            ssh_mock.assert_not_called()
+        c_res = json.loads(out_c)
+        self.assertTrue(c_res["ok"])
+        self.assertTrue(c_res["queued"])
+        self.assertEqual(c_res["execution_target"], "cloud-qa")
+        self.assertEqual(swarmer.read_json(rem_dir / "STOPPED.json")["error_class"], "cancelled")
+
+        # 3. chain cancel propagates exit 1 when cancel fails, and treats rc=7 as skipped (ok=True)
+        spec_c = self._write_spec(
+            "cancel_fail.json",
+            {
+                "name": "cancel-fail",
+                "defaults": {"mode": "single"},
+                "steps": [{"id": "s1", "title": "S1", "brief": "Run"}],
+            },
+        )
+        with mock.patch.object(
+            swarmer, "conversation_rpc", return_value={"conversation": {"id": "c-cf-1"}}
+        ):
+            rc_r, out_r, _ = _run_cli(["chain", "run", str(spec_c), "--cwd", str(self.workspace)])
+        self.assertEqual(rc_r, 0)
+        chain_id = json.loads(out_r)["chain_id"]
+        s1_tid = json.loads(out_r)["tasks"]["s1"]
+
+        with mock.patch.object(swarmer, "_cancel_task_impl", return_value=(1, {"ok": False})):
+            rc_cc_fail, out_cc_fail, _ = _run_cli(["chain", "cancel", chain_id])
+        self.assertEqual(rc_cc_fail, 1)
+        cc_fail_obj = json.loads(out_cc_fail)
+        self.assertFalse(cc_fail_obj["ok"])
+        self.assertEqual(len(cc_fail_obj["failed"]), 1)
+        self.assertEqual(cc_fail_obj["failed"][0]["task_id"], s1_tid)
+
+        skip_res = swarmer_chain.cancel_chain_tasks(chain_id, lambda _tid, _rsn: 7, reason="already done")
+        self.assertTrue(skip_res["ok"])
+        self.assertEqual(skip_res["exit_code"], 0)
+        self.assertIn(s1_tid, skip_res["skipped"])
+
+    def test_chain_dry_run_three_cycle_relative_brief_stdin_and_external_dep(self) -> None:
+        # 1. 3-cycle a -> b -> c -> a -> exit 2
+        p_3cyc = self._write_spec(
+            "cycle3.json",
+            {
+                "name": "cyc3",
+                "steps": [
+                    {"id": "a", "title": "A", "brief": "A", "depends_on": ["c"]},
+                    {"id": "b", "title": "B", "brief": "B", "depends_on": ["a"]},
+                    {"id": "c", "title": "C", "brief": "C", "depends_on": ["b"]},
+                ],
+            },
+        )
+        rc_c3, _, err_c3 = _run_cli(["chain", "run", str(p_3cyc), "--dry-run"])
+        self.assertEqual(rc_c3, 2)
+        self.assertIn("dependency_cycle", err_c3)
+
+        # 2. Relative brief_file resolved against spec file dir AND stdin `-` with --cwd
+        spec_dir = self.root / "specs"
+        briefs_dir = spec_dir / "briefs"
+        briefs_dir.mkdir(parents=True)
+        (briefs_dir / "step1.md").write_text("Step one brief from file.\n", encoding="utf-8")
+
+        p_rel = spec_dir / "rel_spec.json"
+        p_rel.write_text(
+            json.dumps(
+                {
+                    "name": "rel-brief",
+                    "steps": [{"id": "s1", "title": "S1", "brief_file": "briefs/step1.md"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_rel, out_rel, err_rel = _run_cli(["chain", "run", str(p_rel), "--dry-run"])
+        self.assertEqual(rc_rel, 0, msg=err_rel)
+        self.assertTrue(json.loads(out_rel)["valid"])
+
+        stdin_spec = json.dumps(
+            {
+                "name": "stdin-rel",
+                "steps": [{"id": "s1", "title": "S1", "brief_file": "briefs/step1.md"}],
+            }
+        )
+        with mock.patch("sys.stdin", io.StringIO(stdin_spec)):
+            rc_in, out_in, err_in = _run_cli(
+                ["chain", "run", "-", "--dry-run", "--cwd", str(spec_dir)]
+            )
+        self.assertEqual(rc_in, 0, msg=err_in)
+        self.assertTrue(json.loads(out_in)["valid"])
+
+        # 3. External existing task_id dependency
+        self._create_task("ext-task-99", "c-ext-99", title="Existing external")
+        p_ext = self._write_spec(
+            "ext_dep.json",
+            {
+                "name": "ext-dep",
+                "steps": [
+                    {"id": "after", "title": "After ext", "brief": "Run after ext", "depends_on": ["ext-task-99"]},
+                    {"id": "final", "title": "Final", "brief": "Finalize", "depends_on": ["after"]},
+                ],
+            },
+        )
+        rc_ext, out_ext, err_ext = _run_cli(["chain", "run", str(p_ext), "--dry-run"])
+        self.assertEqual(rc_ext, 0, msg=err_ext)
+        ext_obj = json.loads(out_ext)
+        self.assertTrue(ext_obj["valid"])
+        self.assertEqual(ext_obj["layers"], [["after"], ["final"]])
+        self.assertEqual(ext_obj["steps"][0]["external_depends_on"], ["ext-task-99"])
+
+    def test_chain_wait_and_multi_wait_queued_transitions_and_any(self) -> None:
+        # 1. chain wait transitions a queued step -> launched -> done inside the wait loop
+        spec = self._write_spec(
+            "cw_trans.json",
+            {
+                "name": "cw-trans",
+                "defaults": {"mode": "single"},
+                "steps": [
+                    {"id": "s1", "title": "S1", "brief": "First"},
+                    {"id": "s2", "title": "S2", "brief": "Second", "depends_on": ["s1"]},
+                ],
+            },
+        )
+        with mock.patch.object(
+            swarmer, "conversation_rpc", return_value={"conversation": {"id": "c-cw-s1"}}
+        ):
+            rc_r, out_r, err_r = _run_cli(["chain", "run", str(spec), "--cwd", str(self.workspace)])
+        self.assertEqual(rc_r, 0, msg=err_r)
+        run_obj = json.loads(out_r)
+        chain_id = run_obj["chain_id"]
+        s1_tid = run_obj["tasks"]["s1"]
+        s2_tid = run_obj["tasks"]["s2"]
+        s1_dir = self.state_dir / "tasks" / s1_tid
+        s2_dir = self.state_dir / "tasks" / s2_tid
+
+        cw_ticks = {"n": 0}
+
+        def cw_sleep(_sec: float) -> None:
+            cw_ticks["n"] += 1
+            if cw_ticks["n"] == 1:
+                swarmer.atomic_write_json(
+                    s1_dir / "DONE.json",
+                    {"schema_version": 1, "status": "ok", "summary": "S1_DONE"},
+                )
+                swarmer.atomic_write_text(s1_dir / "report.md", "S1_DONE\n")
+            elif cw_ticks["n"] == 2:
+                m2 = swarmer.read_json(s2_dir / "meta.json")
+                m2["queued"] = False
+                m2["launched"] = True
+                m2["conversation_id"] = "c-cw-s2"
+                m2["state"] = "active"
+                swarmer.atomic_write_json(s2_dir / "meta.json", m2)
+            elif cw_ticks["n"] == 3:
+                swarmer.atomic_write_json(
+                    s2_dir / "DONE.json",
+                    {"schema_version": 1, "status": "ok", "summary": "S2_TRANSITION_DONE"},
+                )
+                swarmer.atomic_write_text(s2_dir / "report.md", "S2_TRANSITION_DONE\n")
+
+        def running_rpc(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_RUNNING"}}
+            return {"conversations": []}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=running_rpc), mock.patch(
+            "time.sleep", side_effect=cw_sleep
+        ):
+            rc_cw, out_cw, err_cw = _run_cli(["chain", "wait", chain_id, "--poll", "1"])
+        self.assertEqual(rc_cw, 0, msg=err_cw)
+        self.assertIn("done:ok", out_cw)
+        self.assertIn("S1_DONE", out_cw)
+        self.assertIn("S2_TRANSITION_DONE", out_cw)
+        self.assertGreaterEqual(cw_ticks["n"], 3)
+
+        # 2. Multi-task wait with queued + running: wait-all transitions queued -> launched -> done
+        self._create_task("t-mw-run", "c-mw-run", title="Running sibling")
+        rc_mq, out_mq, _ = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Queued sibling",
+                "--depends-on",
+                "t-mw-run",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Wait with sibling",
+            ]
+        )
+        self.assertEqual(rc_mq, 0)
+        mw_qid = json.loads(out_mq)["task_id"]
+        mw_rdir = self.state_dir / "tasks" / "t-mw-run"
+        mw_qdir = self.state_dir / "tasks" / mw_qid
+        mw_ticks = {"n": 0}
+
+        def mw_sleep(_sec: float) -> None:
+            mw_ticks["n"] += 1
+            if mw_ticks["n"] == 1:
+                swarmer.atomic_write_json(
+                    mw_rdir / "DONE.json",
+                    {"schema_version": 1, "status": "ok", "summary": "MW_RUN_OK"},
+                )
+                swarmer.atomic_write_text(mw_rdir / "report.md", "MW_RUN_OK\n")
+            elif mw_ticks["n"] == 2:
+                mq = swarmer.read_json(mw_qdir / "meta.json")
+                mq["queued"] = False
+                mq["launched"] = True
+                mq["conversation_id"] = "c-mw-q"
+                mq["state"] = "active"
+                swarmer.atomic_write_json(mw_qdir / "meta.json", mq)
+            elif mw_ticks["n"] == 3:
+                swarmer.atomic_write_json(
+                    mw_qdir / "DONE.json",
+                    {"schema_version": 1, "status": "ok", "summary": "MW_QUEUED_OK"},
+                )
+                swarmer.atomic_write_text(mw_qdir / "report.md", "MW_QUEUED_OK\n")
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=running_rpc), mock.patch(
+            "time.sleep", side_effect=mw_sleep
+        ):
+            rc_mw, out_mw, err_mw = _run_cli(["wait", "t-mw-run", mw_qid, "--poll", "1"])
+        self.assertEqual(rc_mw, 0, msg=err_mw)
+        self.assertIn("MW_RUN_OK", out_mw)
+        self.assertIn("MW_QUEUED_OK", out_mw)
+
+        # 3. Multi-task wait --any returns immediately when first task finishes while sibling is queued
+        self._create_task("t-any-fast", "c-any-fast", title="Fast sibling")
+        swarmer.atomic_write_json(
+            self.state_dir / "tasks" / "t-any-fast" / "DONE.json",
+            {"schema_version": 1, "status": "ok", "summary": "FAST_FIRST"},
+        )
+        swarmer.atomic_write_text(self.state_dir / "tasks" / "t-any-fast" / "report.md", "FAST_FIRST\n")
+        rc_aq, out_aq, _ = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Still queued sibling",
+                "--depends-on",
+                "t-any-fast",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "Stay queued",
+            ]
+        )
+        self.assertEqual(rc_aq, 0)
+        any_qid = json.loads(out_aq)["task_id"]
+        with mock.patch.object(swarmer, "conversation_rpc") as rpc_mock:
+            rc_any, out_any, err_any = _run_cli(["wait", "t-any-fast", any_qid, "--any", "--poll", "1"])
+            rpc_mock.assert_not_called()
+        self.assertEqual(rc_any, 0, msg=err_any)
+        self.assertIn("FAST_FIRST", out_any)
+        self.assertIn("queued", out_any)
 
 
 if __name__ == "__main__":

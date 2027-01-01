@@ -4,15 +4,16 @@ description: >-
   Mega-Coordinator mode: keep this conversation clean and thin as your single
   human-facing control plane while delegating coding, research, and parallel
   multi-file work to fresh Gemini Helium (XHigh) subagents and isolated Swarm
-  sessions with SHA-bound verification, stall watchdogs, cancel, safe merge,
-  multi-wait, live workspace pulse, 429 recovery, worktree hygiene, remote
-  target sync/pull parity, bootstrap, init, doctor, and stats.
+  sessions with SHA-bound verification, task chains / DAG pipelines, stall
+  watchdogs, cancel, safe merge, multi-wait, live workspace pulse, 429 recovery,
+  worktree hygiene, remote target sync/pull parity, bootstrap, init, doctor, and
+  stats.
   Activate when the user invokes /swarmer or asks to work in Mega-Coordinator /
   Swarmer mode. NEVER activate inside a spawned child session whose prompt
   contains SWARMER_TASK_ID.
 ---
 
-# Swarmer — Mega-Coordinator Playbook (`v1.3.1`)
+# Swarmer — Mega-Coordinator Playbook (`v1.4.0`)
 
 You are operating as a **Mega-Coordinator**: the user chats comfortably in this
 single continuous session, while actual technical work executes in **fresh,
@@ -159,6 +160,39 @@ Key flags:
   `conversation://<id>` links still work; failed/blocked sessions stay visible
   unless `all` is configured). Pass `--keep-open` to pin a specific session in
   the sidebar.
+- `--depends-on <id1,id2>` / `--auto-merge-deps` / `--merge-strategy default|ff-only|squash` / `--on-dep-failure cancel|run`:
+  queues a **deferred launch** until all upstream tasks finish — no worktree,
+  no `base_sha`, no `pulse.md`, and no `ConversationService` RPC are created
+  while queued. Unknown dependencies and cycles fail with exit `2`; already-failed
+  dependencies under `cancel` fail with exit `4` (recursion guard still applies).
+  When upstream finishes, the detached watcher acquires an atomic `.launch.lock`
+  (single-launch invariant), optionally merges upstream worktree branches under a
+  per-repo merge lock (deduplicating shared fan-out dependencies), injects
+  `## Upstream Dependency Results` into the brief, creates any downstream
+  worktree off the newly merged `HEAD`, and launches with the **same**
+  `task_id`. On exit `8` (429 cooldown), it waits once for cooldown expiry
+  (cancel-aware) and retries.
+
+### Step D: Task Chains & DAG Pipelines (`v1.4.0`)
+
+Use `chain` for multi-step pipelines with parallel fan-out/fan-in layers:
+
+```bash
+python3 "<SWARMER_CLI>" chain run pipeline.json --dry-run
+python3 "<SWARMER_CLI>" chain run pipeline.json --auto-merge --merge-strategy ff-only --on-dep-failure cancel --wait
+python3 "<SWARMER_CLI>" chain status <chain_id>
+python3 "<SWARMER_CLI>" chain list
+python3 "<SWARMER_CLI>" chain wait <chain_id>
+python3 "<SWARMER_CLI>" chain cancel <chain_id> --reason "Superseded"
+```
+
+- `chain run` validates the full DAG up front (Kahn's topo sort, cycle and
+  unknown-dep detection, parallel layer computation, external `task_id` refs,
+  `-` stdin), launches Layer 0 immediately, and queues dependent steps.
+- `chain wait` tracks `queued -> launched -> done/stopped` transitions (also
+  detecting a dead `watcher_pid` as `chain_runner_exited`, exit `4`).
+- `chain cancel` cancels `queued` steps first (without calling RPC) and then
+  running steps.
 
 ### Step C: Background Reactive Wait (Zero Polling Tokens!)
 
@@ -209,6 +243,13 @@ When `spawn` or `wait` finishes:
     to resume cleanly with `--fallback-model neon-xhigh` or wait for expiry.
   - `permission_wait`: Give the user the clickable session link so they can
     approve directly in that session.
+  - `dependency_failed`: An upstream task failed under `--on-dep-failure cancel`;
+    downstream stopped without launching (and cascaded to dependent steps).
+    Inspect or resume the failed upstream task, or re-run with
+    `--on-dep-failure run` to launch with failure context injected.
+  - `dependency_merge_failed`: `--auto-merge-deps` hit a conflict or merge error;
+    the merge was aborted cleanly and downstream stopped without launching.
+    Resolve the upstream branch conflict manually before retrying.
   - `enospc` / `timeout` / `runtime_error` / `idle_no_report`: Run
     `swarmer.py cleanup --done` if disk is tight, or spawn a fresh continuation
     that automatically inherits the brief, error reason, and current git diff:
@@ -230,7 +271,10 @@ When `spawn` or `wait` finishes:
 ## 5. Utility & Lifecycle Commands
 
 - **Live dashboard, cooldowns, worktree hygiene & targets:**
-  `python3 "<SWARMER_CLI>" status` (includes `worktree_hygiene`; add `--all-targets` to probe remote SSH targets)
+  `python3 "<SWARMER_CLI>" status` (includes `worktree_hygiene` and `queued` tasks without RPC; add `--all-targets` to probe remote SSH targets)
+- **Task chains & DAG pipelines:**
+  `python3 "<SWARMER_CLI>" chain run <spec.json> [--auto-merge] [--merge-strategy default|ff-only|squash] [--on-dep-failure cancel|run] [--dry-run] [--wait]` /
+  `chain status <chain_id>` / `chain list` / `chain wait <chain_id>` / `chain cancel <chain_id>`
 - **Bootstrap digest after `/compact` or resuming an older chat:**
   `python3 "<SWARMER_CLI>" bootstrap [--json] [--limit 5] [--cwd ...] [--project-id ...]`
 - **Initialize project `.swarmer.json`:**
