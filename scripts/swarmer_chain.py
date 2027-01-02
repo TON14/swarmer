@@ -45,6 +45,7 @@ from swarmer_common import (
     now_iso,
     read_json,
     resolve_budget_policy,
+    resolve_mode_policy,
     resolve_model,
     resolve_project_identity,
     state_root,
@@ -925,6 +926,7 @@ def queue_dependent_task(
     pkey = str(spec_copy.get("project_key") or eff_pkey)
     exec_target = str(spec_copy.get("execution_target") or "local").strip() or "local"
     mode = str(spec_copy.get("mode") or "swarm")
+    allow_single = bool(spec_copy.get("allow_single", False))
     access = str(spec_copy.get("access") or "rw")
     model = _resolve_display_model(spec_copy, cwd_str)
 
@@ -945,6 +947,7 @@ def queue_dependent_task(
         "project_key": pkey,
         "cwd": cwd_str,
         "mode": mode,
+        "allow_single": allow_single,
         "access": access,
         "model": model,
         "depends_on": deps,
@@ -957,6 +960,10 @@ def queue_dependent_task(
         "brief_path": str(brief_path),
         "brief_raw_path": str(brief_raw_path),
     }
+    if "enforce_swarm" in spec_copy and spec_copy["enforce_swarm"] is not None:
+        meta["enforce_swarm"] = bool(spec_copy["enforce_swarm"])
+    if "mode_upgraded_from" in spec_copy:
+        meta["mode_upgraded_from"] = spec_copy["mode_upgraded_from"]
     if eff_budgets is not None:
         meta["budgets"] = eff_budgets
         meta["budget_warnings"] = []
@@ -966,9 +973,11 @@ def queue_dependent_task(
     if start_watcher and os.environ.get("SWARMER_NO_DETACH") != "1":
         watcher_pid = spawn_chain_watcher(task_id, script_path=sp)
 
-    return {
+    out = {
         "status": "queued",
         "task_id": task_id,
+        "mode": mode,
+        "allow_single": allow_single,
         "depends_on": deps,
         "auto_merge_deps": bool(auto_merge_deps),
         "merge_strategy": merge_strategy,
@@ -977,6 +986,11 @@ def queue_dependent_task(
         "watcher_pid": watcher_pid or None,
         "wait_command": f'python3 "{sp}" wait {task_id}',
     }
+    if "enforce_swarm" in spec_copy and spec_copy["enforce_swarm"] is not None:
+        out["enforce_swarm"] = bool(spec_copy["enforce_swarm"])
+    if "mode_upgraded_from" in spec_copy:
+        out["mode_upgraded_from"] = spec_copy["mode_upgraded_from"]
+    return out
 
 
 def _record_stopped(tdir: Path, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1431,6 +1445,57 @@ def step_queued_task(
         enriched_brief = f"{upstream_ctx.rstrip()}\n\n---\n\n{raw_brief.lstrip()}" if upstream_ctx else raw_brief
 
         spawn_spec = dict(meta.get("spawn_spec") or {})
+        eff_allow_single = bool(
+            spawn_spec["allow_single"]
+            if "allow_single" in spawn_spec and spawn_spec["allow_single"] is not None
+            else meta.get("allow_single", False)
+        )
+        raw_step_mode_val = (
+            spawn_spec.get("mode")
+            if spawn_spec.get("mode") is not None
+            else meta.get("mode")
+        )
+        step_cwd_str = str(Path(str(spawn_spec.get("cwd") or meta.get("cwd") or os.getcwd())).resolve())
+        try:
+            step_project_cfg, _ = load_project_config(Path(step_cwd_str))
+        except RuntimeError:
+            step_project_cfg = {}
+        try:
+            mode_policy = resolve_mode_policy(
+                step_project_cfg,
+                cli_mode=str(raw_step_mode_val) if raw_step_mode_val is not None else None,
+                allow_single=eff_allow_single,
+            )
+        except ValueError as exc:
+            err_msg = str(exc)
+            _record_stopped(
+                tdir,
+                {
+                    "task_id": task_id,
+                    "reason": "chain_launch_failed",
+                    "error_class": "runtime_error",
+                    "exit_code": 2,
+                    "error": err_msg,
+                },
+            )
+            return {
+                "state": "stopped",
+                "task_id": task_id,
+                "reason": "chain_launch_failed",
+                "error_class": "runtime_error",
+                "exit_code": 2,
+                "error": err_msg,
+            }
+        eff_mode_upgraded_from = (
+            spawn_spec.get("mode_upgraded_from")
+            if spawn_spec.get("mode_upgraded_from") is not None
+            else (
+                meta.get("mode_upgraded_from")
+                if meta.get("mode_upgraded_from") is not None
+                else mode_policy["mode_upgraded_from"]
+            )
+        )
+        eff_enforce_swarm = bool(mode_policy["enforce_swarm"])
         extra_meta = {
             "depends_on": depends_on,
             "auto_merge_deps": auto_merge_deps,
@@ -1444,6 +1509,9 @@ def step_queued_task(
             "state": "active",
             "watcher_pid": int(meta.get("watcher_pid") or 0),
             "merged_dependencies": merged_deps,
+            "allow_single": eff_allow_single,
+            "enforce_swarm": eff_enforce_swarm,
+            "mode_upgraded_from": eff_mode_upgraded_from,
         }
         if isinstance(meta.get("budgets"), dict):
             extra_meta["budgets"] = dict(meta["budgets"])
@@ -1452,7 +1520,8 @@ def step_queued_task(
         spawn_kwargs: dict[str, Any] = {
             "title": str(spawn_spec.get("title") or meta.get("title") or task_id),
             "brief_text": enriched_brief,
-            "mode": str(spawn_spec.get("mode") or meta.get("mode") or "swarm"),
+            "mode": str(mode_policy["mode"]),
+            "allow_single": eff_allow_single,
             "access": str(spawn_spec.get("access") or meta.get("access") or "rw"),
             "raw_model": spawn_spec.get("raw_model"),
             "raw_verifier_model": spawn_spec.get("raw_verifier_model"),
@@ -1625,6 +1694,25 @@ def validate_chain_spec(
             "message": f"Invalid on_dep_failure `{chain_on_dep_failure}`; expected one of {list(VALID_ON_DEP_FAILURE)}.",
         }
 
+    if "allow_single" in spec and spec["allow_single"] is not None and not isinstance(spec["allow_single"], bool):
+        return {
+            "ok": False,
+            "exit_code": 2,
+            "error": "invalid_allow_single",
+            "message": f"Invalid `allow_single` ({spec['allow_single']!r}); expected a boolean.",
+        }
+    if (
+        "allow_single" in defaults
+        and defaults["allow_single"] is not None
+        and not isinstance(defaults["allow_single"], bool)
+    ):
+        return {
+            "ok": False,
+            "exit_code": 2,
+            "error": "invalid_allow_single",
+            "message": f"Invalid `defaults.allow_single` ({defaults['allow_single']!r}); expected a boolean.",
+        }
+
     chain_budgets_overrides: dict[str, Any] = {}
     chain_budgets_norm: dict[str, Any] | None = None
     for budget_src_label, raw_budgets in (
@@ -1726,14 +1814,40 @@ def validate_chain_spec(
                 "message": f"Step `{sid}` requires non-empty `brief` or `brief_file`.",
             }
 
-        mode = str(_pick(step, "mode", default="swarm")).strip()
-        if mode not in ("swarm", "single"):
+        if (
+            "allow_single" in step
+            and step["allow_single"] is not None
+            and not isinstance(step["allow_single"], bool)
+        ):
             return {
                 "ok": False,
                 "exit_code": 2,
-                "error": "invalid_mode",
-                "message": f"Step `{sid}` has invalid mode `{mode}`; expected 'swarm' or 'single'.",
+                "error": "invalid_allow_single",
+                "message": f"Step `{sid}` has invalid `allow_single` ({step['allow_single']!r}); expected a boolean.",
             }
+        step_allow_single = bool(_pick(step, "allow_single", default=False))
+
+        raw_mode_val = _pick(step, "mode", default=None)
+        if raw_mode_val is not None:
+            if not isinstance(raw_mode_val, str):
+                return {
+                    "ok": False,
+                    "exit_code": 2,
+                    "error": "invalid_mode",
+                    "message": f"Step `{sid}` has invalid mode {raw_mode_val!r}; expected 'swarm' or 'single'.",
+                }
+            raw_mode_spec: str | None = raw_mode_val.strip().lower()
+            if raw_mode_spec not in ("swarm", "single"):
+                return {
+                    "ok": False,
+                    "exit_code": 2,
+                    "error": "invalid_mode",
+                    "message": f"Step `{sid}` has invalid mode `{raw_mode_spec}`; expected 'swarm' or 'single'.",
+                }
+            mode = raw_mode_spec
+        else:
+            raw_mode_spec = None
+            mode = "swarm"
         access = str(_pick(step, "access", default="rw")).strip()
         if access not in ("rw", "ro"):
             return {
@@ -1828,6 +1942,8 @@ def validate_chain_spec(
                 "title": title,
                 "brief": brief_text,
                 "mode": mode,
+                "raw_mode_spec": raw_mode_spec,
+                "allow_single": step_allow_single,
                 "access": access,
                 "raw_model": _pick(step, "model", "raw_model", default=None),
                 "raw_verifier_model": _pick(step, "verifier_model", "raw_verifier_model", default=None),
@@ -1906,6 +2022,8 @@ def execute_chain_run(
     auto_merge: bool | None = None,
     merge_strategy: str | None = None,
     on_dep_failure: str | None = None,
+    cli_mode: str | None = None,
+    allow_single: bool = False,
     cli_max_runtime: int | None = None,
     cli_max_tokens: int | None = None,
     cli_max_compactions: int | None = None,
@@ -1996,6 +2114,29 @@ def execute_chain_run(
             2,
         )
 
+    try:
+        if not isinstance(allow_single, bool):
+            raise ValueError(f"Invalid allow_single ({allow_single!r}); expected a boolean.")
+        step_mode_policies: dict[str, dict[str, Any]] = {}
+        for step in validated["steps"]:
+            eff_mode = cli_mode if cli_mode is not None else step.get("raw_mode_spec")
+            eff_allow_single = bool(allow_single or step.get("allow_single", False))
+            step_mode_policies[step["id"]] = resolve_mode_policy(
+                project_cfg,
+                cli_mode=eff_mode,
+                allow_single=eff_allow_single,
+            )
+    except ValueError as exc:
+        return (
+            {
+                "ok": False,
+                "exit_code": 2,
+                "error": "invalid_mode",
+                "message": str(exc),
+            },
+            2,
+        )
+
     chain_id = make_chain_id(validated["name"])
     id_to_task_id: dict[str, str] = {}
     for step in validated["steps"]:
@@ -2005,6 +2146,7 @@ def execute_chain_run(
     record_steps: list[dict[str, Any]] = []
     for step in validated["steps"]:
         sid = step["id"]
+        step_mp = step_mode_policies[sid]
         mapped_deps = [id_to_task_id.get(d, d) for d in step["depends_on"]]
         launch_mode = "immediate" if not mapped_deps else "queued"
         record_steps.append(
@@ -2013,6 +2155,10 @@ def execute_chain_run(
                 "task_id": id_to_task_id[sid],
                 "title": step["title"],
                 "layer": step["layer"],
+                "mode": step_mp["mode"],
+                "allow_single": step_mp["allow_single"],
+                "enforce_swarm": step_mp["enforce_swarm"],
+                "mode_upgraded_from": step_mp["mode_upgraded_from"],
                 "depends_on": list(step["depends_on"]),
                 "depends_on_tasks": mapped_deps,
                 "auto_merge_deps": step["auto_merge_deps"],
@@ -2054,13 +2200,17 @@ def execute_chain_run(
     for layer in validated["layers"]:
         for sid in layer:
             step = step_map[sid]
+            step_mp = step_mode_policies[sid]
             step_task_id = id_to_task_id[sid]
             mapped_deps = [id_to_task_id.get(d, d) for d in step["depends_on"]]
             step_budgets = dict(step_budgets_map[sid])
 
             spawn_spec = {
                 "title": step["title"],
-                "mode": step["mode"],
+                "mode": step_mp["mode"],
+                "allow_single": step_mp["allow_single"],
+                "enforce_swarm": step_mp["enforce_swarm"],
+                "mode_upgraded_from": step_mp["mode_upgraded_from"],
                 "access": step["access"],
                 "raw_model": step["raw_model"],
                 "raw_verifier_model": step["raw_verifier_model"],
@@ -2090,7 +2240,8 @@ def execute_chain_run(
                         spawn_fn(
                             title=step["title"],
                             brief_text=step["brief"],
-                            mode=step["mode"],
+                            mode=step_mp["mode"],
+                            allow_single=step_mp["allow_single"],
                             access=step["access"],
                             raw_model=step["raw_model"],
                             raw_verifier_model=step["raw_verifier_model"],
@@ -2117,6 +2268,9 @@ def execute_chain_run(
                                 "auto_merge_deps": step["auto_merge_deps"],
                                 "merge_strategy": step["merge_strategy"],
                                 "on_dep_failure": step["on_dep_failure"],
+                                "allow_single": step_mp["allow_single"],
+                                "enforce_swarm": step_mp["enforce_swarm"],
+                                "mode_upgraded_from": step_mp["mode_upgraded_from"],
                                 "budgets": dict(step_budgets),
                                 "budget_warnings": [],
                                 "queued": False,
@@ -2150,7 +2304,10 @@ def execute_chain_run(
                                 "project_id": proj_id,
                                 "project_key": pkey,
                                 "cwd": cwd_str,
-                                "mode": step["mode"],
+                                "mode": step_mp["mode"],
+                                "allow_single": step_mp["allow_single"],
+                                "enforce_swarm": step_mp["enforce_swarm"],
+                                "mode_upgraded_from": step_mp["mode_upgraded_from"],
                                 "access": step["access"],
                                 "model": _resolve_display_model(spawn_spec, cwd_str),
                                 "chain_id": chain_id,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native stdio MCP App server for Swarmer Mission Control (v1.6.1).
+"""Native stdio MCP App server for Swarmer Mission Control (v1.7.0).
 
 Implements newline-delimited JSON-RPC 2.0 over stdin/stdout (UTF-8) using
 Python 3.10+ stdlib only. All diagnostics go to stderr; stdout carries ONLY
@@ -47,6 +47,7 @@ from swarmer_common import (  # noqa: E402
     resolve_archive_policy,
     resolve_auto_bootstrap_policy,
     resolve_budget_policy,
+    resolve_mode_policy,
     resolve_model_defaults,
     state_root,
     unpin_invariant,
@@ -66,7 +67,7 @@ from swarmer_templates import (  # noqa: E402
 )
 
 SERVER_NAME = "swarmer-dashboard"
-SERVER_VERSION = "1.6.1"
+SERVER_VERSION = "1.7.0"
 DASHBOARD_URI = "ui://swarmer/dashboard.html"
 DASHBOARD_MIME = "text/html;profile=mcp-app"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
@@ -750,7 +751,16 @@ def _effective_config(eff_cwd: Path) -> dict[str, Any]:
             "max_compactions": int(DEFAULT_USER_CONFIG["default_max_compactions"]),
             "action": str(DEFAULT_USER_CONFIG["default_budget_action"]),
         }
+    try:
+        mode_policy = resolve_mode_policy(cfg)
+    except ValueError:
+        mode_policy = {
+            "default_mode": str(DEFAULT_USER_CONFIG["default_mode"]),
+            "enforce_swarm": bool(DEFAULT_USER_CONFIG["enforce_swarm"]),
+        }
     return {
+        "default_mode": mode_policy["default_mode"],
+        "enforce_swarm": mode_policy["enforce_swarm"],
         "models": models,
         "archive_policy": archive_policy,
         "auto_bootstrap": auto_bootstrap,

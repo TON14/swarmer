@@ -94,8 +94,8 @@ Open a chat in Google Antigravity and run:
 | :--- | :--- | :--- | :--- |
 | **Tier 0** | Direct reply in Mega-Coordinator | Instant | Discussion, requirement clarifying, planning, reviewing concise reports |
 | **Tier 1** | `invoke_subagent` (`Gemini Helium XHigh`) | ~8–15s | Focused tasks (1–3 files, targeted bugfix, read-only research) with zero sidebar clutter |
-| **Tier 2A** | `swarmer.py spawn --mode single` | ~7–10s | Medium standalone task as its own clean sidebar session without Swarm overhead |
-| **Tier 2B** | `swarmer.py spawn --mode swarm` | ~35–45s | Large, multi-file, parallel, or high-stakes changes: Swarm coordinator + workers + `@verifier` + Swarm UI |
+| **Tier 2A** | `swarmer.py spawn --mode single --allow-single` | ~7–10s | Opt-in only: trivial 1-step check or explicit user request for no Swarm (`enforce_swarm: true` auto-upgrades plain `--mode single` to `swarm`) |
+| **Tier 2B** | `swarmer.py spawn --mode swarm` *(default)* | ~35–45s | Default for all standalone Tier 2 sessions: Swarm coordinator + workers + `@verifier` + Swarm UI |
 | **Tier 2C** | `run_workflow` | Fast batch | Repetitive checks across 5+ files with structured JSON output and budgets |
 
 ---
@@ -108,20 +108,22 @@ Open a chat in Google Antigravity and run:
 - Native Antigravity entrypoints on `open_dashboard`: **`aux_pane`** (`hideFloatingComposer: true`) and **`global`**.
 - **4 tabs**: `Tasks`, `Chains (DAG)`, `Templates`, and `Memory & Ops` — backed by 9 MCP tools (`open_dashboard` plus 8 app-only tools with `visibility: ["app"]`: `app_refresh`, `app_inspect_task`, `app_run_doctor`, `app_merge_dry_run`, `app_cancel_task`, `app_cleanup_done`, `app_pin_invariant`, `app_unpin_invariant`).
 
-### 2. Chain Templates & DAG Pipelines
+### 2. Swarm-First Policy, Chain Templates & DAG Pipelines
+- **Swarm-first enforcement (`v1.7.0`):** `default_mode: "swarm"` and `enforce_swarm: true` are built-in defaults (`CLI > .swarmer.json > user config > default`). Plain `--mode single` on `spawn`, `resume`, or `chain run` auto-upgrades to `swarm` (recording `mode_upgraded_from: "single"` and adding the explicit `"swarm"` tag alongside `"swarmer-swarm"`) unless `--allow-single` (or step `"allow_single": true`) is passed or `enforce_swarm` is disabled.
 - Deferred dependency launches via `spawn --depends-on <id1,id2>` with `--auto-merge-deps`, `--merge-strategy default|ff-only|squash`, and `--on-dep-failure cancel|run`.
 - Atomic `.launch.lock` prevents duplicate starts; per-repo merge locks serialize concurrent fan-in merges. Downstream briefs automatically receive `## Upstream Dependency Results`, and failures propagate canonically (`dependency_failed`, `dependency_merge_failed`, `chain_runner_exited`).
-- Declarative DAG orchestration via `chain run|status|list|wait|cancel` (supports JSON file, `-` stdin, Kahn topological layers, cycle detection, and `--dry-run`).
+- Declarative DAG orchestration via `chain run|status|list|wait|cancel` (supports JSON file, `-` stdin, `--mode`, `--allow-single`, Kahn topological layers, cycle detection, and `--dry-run`).
 - Reusable templates via `template list|show|render` and `chain run --template <name> --var KEY=VALUE` with strict `{{param}}` substitution (no `str.format()` or `eval()`), `foreach_param` / `@foreach:<param>` expansion, and discovery precedence `project > user > builtin`.
-- **4 built-in templates**: `research-implement`, `plan-build-verify`, `fanout-integrate`, `audit-fix-reaudit`.
+- **4 built-in templates**: `research-implement` (`research` marked `allow_single: true`), `plan-build-verify` (`plan` marked `allow_single: true`), `fanout-integrate`, `audit-fix-reaudit` (`reaudit` runs in `swarm` mode).
 
 ### 3. Budget & Stall Guardrails
 - Per-task and per-chain budgets: `--max-runtime` (wall-clock seconds), `--max-tokens` (active `input + output`, excluding `cache_read_tokens`), `--max-compactions`, and `--budget-action warn|pause|cancel` (global defaults: `0`, `0`, `0`, `"pause"`).
-- Stall watchdog in `wait` (`--stall-timeout`, default `600s`, `0` disables): tracks the latest of `created_ts`, `updateTime`, and transcript `mtime`. Returns `exit 4` (`stalled_or_permission_wait`) with `conversation://<id>` without killing, archiving, or deleting the session.
+- Stall watchdog in `wait` (`--stall-timeout`, default `600s`, `0` disables): tracks the latest of `created_ts`, `updateTime`, transcript `mtime`, and active background task log `mtime`. Returns `exit 4` (`stalled_or_permission_wait`) with `conversation://<id>` without killing, archiving, or deleting the session.
+- **Background-task-aware idle detection (`v1.7.0`):** tracks unmatched `RUNNING` background commands across coordinator and worker transcripts (ignoring non-terminal `still running after` notices until completion/cancellation), preventing false `idle_no_report` while workers wait reactively on long builds/tests, and surfaces `active_background_tasks` in `inspect`.
 - Error taxonomy (`quota_429`, `enospc`, `timeout`, `permission_wait`, `cancelled`, `budget_limit`, `runtime_error`, `idle_no_report`, and chain error classes) plus shared per-model 429 cooldown with automatic fallback switching (`default_fallback_model: "gemini-4-neon-xhigh"`).
 
 ### 4. SHA-Bound Attestation & Safe Merge
-- Completion reports (`DONE.json`, `schema_version: 1`) bind `base_sha`, `head_sha`, and actual `git diff`. Fail-closed (`exit 7`) on dirty worktrees, mutations in `--access ro`, missing `--cross-verify` worker model attestation, or failing `complete_gate_cmd`.
+- Completion reports (`DONE.json`, `schema_version: 1`) bind `base_sha`, `head_sha`, and actual `git diff`, plus `workers_count` and `swarm_workers_verified`. Fail-closed (`exit 7`) on dirty worktrees, mutations in `--access ro`, `mode=swarm` tasks with `0` observed workers (`swarm_no_workers_observed`, unless `--allow-no-workers` is passed), missing `--cross-verify` worker model attestation, or failing `complete_gate_cmd`.
 - Safe `merge` (`--dry-run` via `git merge-tree --write-tree`, `--ff-only`, `--squash`, automatic rollback on conflict) refuses dirty repos or non-`ok` tasks unless `--force` is passed.
 - Safe `cleanup --done` refuses to remove dirty or unmerged worktrees without `--force`; custom `worktree_create_cmd` / `worktree_cleanup_cmd` and nested `git_repo` are supported.
 
@@ -134,7 +136,7 @@ Open a chat in Google Antigravity and run:
 ### 6. Hybrid Remote SSH Targets
 - Configure `targets.<name>` in `.swarmer.json` to probe load/RAM/disk, `agy server` status, and SHA-256 drift of `sync_files` in one SSH call (`targets`, `status --all-targets`).
 - `targets sync <name>` atomically syncs changed files over base64 with path-traversal protection, exec-bit preservation, and SHA-256 re-verification (`--dry-run` supported).
-- `--compute-target <name>` injects remote pre-flight state into local `pulse.md`; `--target <name>` runs the session remotely via `agy -p --server` with remote git attestation, automatic `pull_artifacts` (**20 MiB** per-file cap, `--no-pull` opt-out), live remote `inspect`, and SSH process-group `cancel`.
+- `--compute-target <name>` injects remote pre-flight state into local `pulse.md`; `--target <name>` runs the session remotely via `agy -p --server` with Swarm prompt parity (`/swarm [SWARMER_TASK_ID=...]` + `verifier_model`/`cross_verify` persisted in remote `meta.json`), remote git attestation, automatic `pull_artifacts` (**20 MiB** per-file cap, `--no-pull` opt-out), live remote `inspect`, and SSH process-group `cancel`.
 
 ### 7. Operations & Diagnostics
 - `init` auto-detects nested git repos and test commands to scaffold `.swarmer.json` (`--with-gate` adds `complete_gate_cmd`).
@@ -217,6 +219,8 @@ Built-in pre-flight defaults when omitted: `min_free_disk_gb: 2.0`, `min_avail_r
   "auto_archive_on_resume": true,
   "auto_archive_keep_last": 10,
   "auto_bootstrap_after_compact": true,
+  "default_mode": "swarm",
+  "enforce_swarm": true,
   "default_model": "gemini-helium-xhigh",
   "default_fallback_model": "gemini-4-neon-xhigh",
   "default_verifier_model": "",
@@ -266,12 +270,12 @@ Built-in pre-flight defaults when omitted: `min_free_disk_gb: 2.0`, `min_avail_r
 
 ### Orchestration
 ```bash
-python3 scripts/swarmer.py spawn --title "..." --mode swarm|single --access rw|ro [--worktree] [--cross-verify | --no-cross-verify] [--model ID] [--fallback-model ID | --no-fallback] [--verifier-model ID] [--depends-on id1,id2] [--auto-merge-deps] [--merge-strategy default|ff-only|squash] [--on-dep-failure cancel|run] [--compute-target NAME | --target NAME] [--auto-archive ok|all|off | --keep-open] [--max-runtime S] [--max-tokens N] [--max-compactions N] [--budget-action warn|pause|cancel] --brief "..."
+python3 scripts/swarmer.py spawn --title "..." --mode swarm|single [--allow-single] --access rw|ro [--worktree] [--cross-verify | --no-cross-verify] [--model ID] [--fallback-model ID | --no-fallback] [--verifier-model ID] [--depends-on id1,id2] [--auto-merge-deps] [--merge-strategy default|ff-only|squash] [--on-dep-failure cancel|run] [--compute-target NAME | --target NAME] [--auto-archive ok|all|off | --keep-open] [--max-runtime S] [--max-tokens N] [--max-compactions N] [--budget-action warn|pause|cancel] --brief "..."
 python3 scripts/swarmer.py wait <id1> [id2 ...] [--any] [--poll 2] [--timeout 3600] [--stall-timeout 600] [--no-archive] [--no-pull] [--max-runtime S] [--max-tokens N] [--max-compactions N] [--budget-action warn|pause|cancel]
 python3 scripts/swarmer.py cancel <task_id> [--reason "..."] [--keep-open] [--force]
 python3 scripts/swarmer.py merge <task_id> [--ff-only | --squash] [--no-cleanup] [--dry-run] [--force]
-python3 scripts/swarmer.py resume <task_id> [--reuse-worktree] [--note "..."] [--mode swarm|single] [--keep-open] [--keep-old]
-python3 scripts/swarmer.py complete ...
+python3 scripts/swarmer.py resume <task_id> [--reuse-worktree] [--note "..."] [--mode swarm|single] [--allow-single] [--keep-open] [--keep-old]
+python3 scripts/swarmer.py complete ... [--allow-no-workers]
 python3 scripts/swarmer.py cleanup [<task_id> | --done] [--dry-run] [--force] [--all-projects]
 python3 scripts/swarmer.py status [--all-targets]
 python3 scripts/swarmer.py inspect <task_id>
@@ -279,7 +283,7 @@ python3 scripts/swarmer.py inspect <task_id>
 
 ### Chains & Templates
 ```bash
-python3 scripts/swarmer.py chain run [<spec.json> | - | --template <name> --var KEY=VALUE] [--auto-merge] [--merge-strategy default|ff-only|squash] [--on-dep-failure cancel|run] [--dry-run] [--wait] [--max-runtime S] [--max-tokens N] [--max-compactions N] [--budget-action warn|pause|cancel]
+python3 scripts/swarmer.py chain run [<spec.json> | - | --template <name> --var KEY=VALUE] [--mode swarm|single] [--allow-single] [--auto-merge] [--merge-strategy default|ff-only|squash] [--on-dep-failure cancel|run] [--dry-run] [--wait] [--max-runtime S] [--max-tokens N] [--max-compactions N] [--budget-action warn|pause|cancel]
 python3 scripts/swarmer.py chain status <chain_id>
 python3 scripts/swarmer.py chain list [--limit N] [--all-projects]
 python3 scripts/swarmer.py chain wait <chain_id> [--poll 2] [--timeout 3600] [--stall-timeout 600] [--no-archive] [--no-pull]
@@ -308,10 +312,11 @@ python3 scripts/swarmer.py targets sync <target_name> [--dry-run] [--files f1,f2
 ```bash
 python3 scripts/swarmer.py config show [--cwd ...]
 python3 scripts/swarmer.py config set <key> <value>
-# Keys: auto_archive, auto_archive_on_resume, auto_archive_keep_last,
-#       auto_bootstrap_after_compact, default_model, default_fallback_model,
-#       default_verifier_model, default_cross_verify, default_max_runtime,
-#       default_max_tokens, default_max_compactions, default_budget_action
+# Keys: default_mode, enforce_swarm, auto_archive, auto_archive_on_resume,
+#       auto_archive_keep_last, auto_bootstrap_after_compact, default_model,
+#       default_fallback_model, default_verifier_model, default_cross_verify,
+#       default_max_runtime, default_max_tokens, default_max_compactions,
+#       default_budget_action
 python3 scripts/swarmer.py config reset
 python3 scripts/swarmer.py models [--cwd ...]
 python3 scripts/swarmer.py memory {show|add|pin|unpin|clear} [note] [--include-invariants] [--project-id ...] [--cwd ...]
@@ -327,14 +332,14 @@ python3 scripts/swarmer.py cooldown {show|clear} [--model <id>]
 ```text
 swarmer/
 ├── .github/workflows/ci.yml   # GitHub Actions CI workflow
-├── CHANGELOG.md               # Release history (v1.1.0–v1.6.0)
+├── CHANGELOG.md               # Release history (v1.1.0–v1.7.0)
 ├── CONTRIBUTING.md            # Invariants, validation suite, dashboard build guide
 ├── LICENSE                    # MIT License
 ├── README.md                  # English documentation (this file)
 ├── README.ru.md               # Russian documentation mirror
 ├── hooks.json                 # Lifecycle hooks (Stop + PreInvocation)
 ├── mcp_config.json            # MCP server registration for Swarmer Mission Control
-├── plugin.json                # Antigravity plugin manifest (v1.6.0)
+├── plugin.json                # Antigravity plugin manifest (v1.7.0)
 ├── assets/
 │   ├── dashboard.html         # Self-contained MCP App bundle (297.1 KB)
 │   └── logo.svg               # Plugin logo

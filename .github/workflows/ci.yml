@@ -403,7 +403,8 @@ jobs:
           init_res = responses[1]
           assert init_res["protocolVersion"] == "2025-06-18", init_res
           assert init_res["serverInfo"]["name"] == "swarmer-dashboard", init_res
-          assert init_res["serverInfo"]["version"] == "1.6.0", init_res
+          expected_version = json.loads(pathlib.Path("plugin.json").read_text(encoding="utf-8"))["version"]
+          assert init_res["serverInfo"]["version"] == expected_version, init_res
           assert "tools" in init_res["capabilities"] and "resources" in init_res["capabilities"], init_res
 
           # ping

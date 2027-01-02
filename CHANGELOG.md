@@ -4,6 +4,24 @@ All notable changes to **Swarmer** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2027-01-02
+
+### Added
+- Swarm-first mode policy defaults in `DEFAULT_USER_CONFIG` and `resolve_mode_policy` (`scripts/swarmer_common.py`): `default_mode: "swarm"` and `enforce_swarm: true` (precedence `CLI > .swarmer.json > user config > default`, strict validation rejecting invalid values with `ValueError` / `exit 2`).
+- CLI flags `--allow-single` on `spawn`, `resume`, and `chain run` (plus `--mode` on `chain run` and optional `"allow_single": true` per step in chain specs/templates) and `--allow-no-workers` on `complete`.
+- `config set|show|reset` support for `default_mode` and `enforce_swarm`, plus observability in `build_bootstrap_digest` (`effective_config` and header) and `scripts/swarmer_mcp.py` (`effective_config`).
+- Mechanical Swarm worker verification in `cmd_complete`: `mode=swarm` tasks with `0` observed workers fail closed on `--status ok` with `exit 7` (`swarm_no_workers_observed`) unless `--allow-no-workers` or `--allow-unverified` is passed; `DONE.json` attestation records `workers_count` and `swarm_workers_verified`.
+- Explicit `"swarm"` tag alongside `"swarmer-swarm"` in `CreateConversation` tags for Swarm sessions (omitted in `single` mode), plus `mode_upgraded_from` persistence/output when `--mode single` is auto-upgraded to `swarm`.
+- Background-task-aware `summarize_transcript`, `_compute_last_activity_ts`, `wait`, and `inspect`: unmatched `RUNNING` background tasks across coordinator and worker transcripts (ignoring non-terminal `still running after` notices until terminal completion/cancellation) suppress false-positive `idle_no_report`, fold active `.log` `mtime`s into stall tracking (with `file://` URI decoding and path-traversal-guarded `../tasks/task-<N>.log` fallback), and expose `active_background_tasks` in `inspect`.
+
+### Fixed
+- Remote `--target` Swarm parity in `scripts/swarmer_remote.py`: `spawn_remote_task` now starts line 1 with `/swarm [SWARMER_TASK_ID=...]` for `mode="swarm"`, emits `verifier_model`/`cross_verify` instructions, and persists `mode_upgraded_from`, `verifier_model`, and `cross_verify` in remote `meta.json`.
+- Built-in template `audit-fix-reaudit` (`scripts/swarmer_templates.py`): fixed `reaudit` from contradictory `single` + `cross_verify: true` to `mode: "swarm"`; marked intentional single-agent read-only steps (`research` in `research-implement` and `plan` in `plan-build-verify`) with `"allow_single": true`.
+
+### Changed
+- `resume` now auto-upgrades resumed `single` tasks to `swarm` under `enforce_swarm=true` unless `--allow-single` is passed.
+- Bumped `plugin.json` and `scripts/swarmer_mcp.py` `SERVER_VERSION` to `1.7.0`, and updated `skills/swarmer/SKILL.md`, `skills/swarmer-runner/SKILL.md`, `README.md`, and `README.ru.md`.
+
 ## [1.6.1] - 2027-01-01
 
 ### Fixed
@@ -106,6 +124,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Hybrid remote SSH `targets` (`--compute-target`, `--target` via `agy -p --server`).
 - Initial unit test suite (`tests/test_swarmer.py`).
 
+[1.7.0]: https://github.com/TON14/swarmer/compare/v1.6.1...v1.7.0
 [1.6.1]: https://github.com/TON14/swarmer/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/TON14/swarmer/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/TON14/swarmer/compare/v1.4.0...v1.5.0

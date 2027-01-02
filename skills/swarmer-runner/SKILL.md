@@ -9,7 +9,7 @@ description: >-
   ordinary user chats.
 ---
 
-# Swarmer Runner — Isolated Child Execution Playbook (`v1.3`)
+# Swarmer Runner — Isolated Child Execution Playbook (`v1.7`)
 
 You are a fresh, clean-context execution session spawned by the Swarmer
 Mega-Coordinator. Your job is to execute the assigned task thoroughly, verify
@@ -38,7 +38,9 @@ concise structured report.
      `complete --status ok` (dirty worktrees fail closed with exit code `7`).
    - **Read-only (`Access: ro`)**: do NOT create, edit, or delete project files
      (any new dirty files or `HEAD` movement fail closed with exit code `7`).
-   - **Remote `--target` tasks**: remote git attestation (`base_sha`..`head_sha`,
+   - **Remote `--target` tasks**: Swarm runs prepend
+     `/swarm [SWARMER_TASK_ID=...]` on line 1 with `verifier_model` /
+     `cross_verify` instructions. Remote git attestation (`base_sha`..`head_sha`,
      `commits_added`, `dirty_files`, `actual_files_changed`; `ro` excludes
      pre-existing dirty files; non-git dirs fall back safely) is captured
      automatically and mirrored into `DONE.json` and `report.md`. Configured
@@ -46,8 +48,10 @@ concise structured report.
      parent passes `wait --no-pull`.
 4. **Stay observable for watchdog & hygiene checks**:
    - The parent's `swarmer.py wait` runs a stall watchdog (`--stall-timeout`,
-     default `600s`) using coordinator/worker `updateTime` and transcript
-     `mtime`; keep work progressing so healthy runs never look stalled.
+     default `600s`) using coordinator/worker `updateTime`, transcript `mtime`,
+     and active background task `.log` `mtime`; active unmatched `RUNNING`
+     background commands prevent false `idle_no_report` triggers while workers
+     wait reactively. Keep work progressing so healthy runs never look stalled.
    - If the user runs `swarmer.py cancel <task_id>`, Swarmer records
      `STOPPED.json` (`error_class="cancelled"`) and preserves transcripts.
    - Keep worktrees clean and committed so the Mega-Coordinator can safely run
@@ -79,6 +83,12 @@ Follow this disciplined Swarm Coordinator lifecycle:
    - Workers default to your own model (`gemini-helium-xhigh`).
 3. **Always include an independent `@verifier`** (for any code/file-mutating
    or multi-track task):
+   - **Swarm worker enforcement (`mode=swarm`)**: `swarmer.py complete --status ok`
+     mechanically verifies `workers_count >= 1` via `ListConversations`
+     (failing closed with exit code `7`, `swarm_no_workers_observed`, if 0
+     workers were spawned; `--allow-no-workers` is strictly reserved for cases
+     where running without workers is genuinely unavoidable) and records
+     `workers_count` and `swarm_workers_verified` in `DONE.json`.
    - Add a `verifier` worker (`workspace="inherit"`) using the exact
      **Verifier Model** specified in your brief.
    - **Cross-verify enforcement**: when your brief states
@@ -130,9 +140,9 @@ python3 "<SWARMER_CLI>" complete <task_id> \
 ```
 
 If `complete` returns **exit code `7` (`complete_contract_failed`)**, read the
-JSON `failures` list (dirty worktree, `ro` mutation violation, missing
-cross-verifier run, or failing `.swarmer.json` `complete_gate_cmd`), resolve
-each failure, and re-run `complete`.
+JSON `failures` list (dirty worktree, `ro` mutation violation, missing Swarm
+workers / `swarm_no_workers_observed`, missing cross-verifier run, or failing
+`.swarmer.json` `complete_gate_cmd`), resolve each failure, and re-run `complete`.
 
 If you hit a genuine blocker or failing check you cannot resolve:
 - Kill any remaining workers cleanly.

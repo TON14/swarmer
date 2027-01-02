@@ -75,6 +75,7 @@ from swarmer_common import (  # noqa: E402
     SCHEMA_VERSION,
     VALID_AUTO_ARCHIVE_MODES,
     VALID_BUDGET_ACTIONS,
+    VALID_MODES,
     append_budget_warnings,
     append_memory_entry,
     atomic_write_json,
@@ -107,6 +108,7 @@ from swarmer_common import (  # noqa: E402
     resolve_archive_policy,
     resolve_auto_bootstrap_policy,
     resolve_budget_policy,
+    resolve_mode_policy,
     resolve_model,
     resolve_model_defaults,
     resolve_project_identity,
@@ -493,6 +495,8 @@ def build_child_prompt(
             f"- **EXECUTION MODE**: `swarm` (explicitly authorized by `swarmer-runner`). "
             f"Set swarm title, load `swarm_pane` if available, split into clean non-overlapping workers, "
             f"and include a `@verifier` worker (model: `{verifier_model}`).{cv_note} "
+            "Completion (`complete --status ok`) mechanically checks `workers_count >= 1` "
+            "(fails with exit 7 `swarm_no_workers_observed` if 0 workers were observed). "
             "Land/merge all worker changes BEFORE calling `swarm(action='kill')`."
         )
     else:
@@ -783,7 +787,8 @@ def _execute_spawn(
     *,
     title: str,
     brief_text: str,
-    mode: str,
+    mode: str | None = None,
+    allow_single: bool = False,
     access: str,
     raw_model: str | None,
     raw_verifier_model: str | None,
@@ -850,7 +855,45 @@ def _execute_spawn(
     except Exception:  # noqa: BLE001
         pass
 
-    # 2. Resolve model/verification + budget defaults + check shared 429 cooldown
+    # 2. Resolve mode/swarm-enforcement, model/verification + budget defaults + check shared 429 cooldown
+    try:
+        mode_policy = resolve_mode_policy(
+            cfg,
+            cli_mode=mode,
+            allow_single=bool(allow_single),
+        )
+    except ValueError as exc:
+        print(
+            json.dumps(
+                {"error": "invalid_mode_policy", "message": str(exc)},
+                indent=2,
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+    mode = mode_policy["mode"]
+    enforce_swarm = bool(mode_policy["enforce_swarm"])
+    mode_upgraded_from = mode_policy["mode_upgraded_from"]
+    if mode_upgraded_from is None and mode == "swarm":
+        inherited_upgrade = (
+            extra_meta.get("mode_upgraded_from")
+            if isinstance(extra_meta, dict) and extra_meta.get("mode_upgraded_from")
+            else (
+                existing_meta_pre.get("mode_upgraded_from")
+                if isinstance(existing_meta_pre, dict) and existing_meta_pre.get("mode_upgraded_from")
+                else None
+            )
+        )
+        if inherited_upgrade:
+            mode_upgraded_from = str(inherited_upgrade)
+    if mode_upgraded_from == "single":
+        print(
+            "[Swarmer] enforce_swarm=true: auto-upgraded mode from 'single' to 'swarm' "
+            "(pass --allow-single to override).",
+            file=sys.stderr,
+        )
+
     try:
         effective_budgets = resolve_budget_policy(cfg)
         if isinstance(existing_meta_pre, dict) and isinstance(existing_meta_pre.get("budgets"), dict):
@@ -892,7 +935,7 @@ def _execute_spawn(
     )
     requested_model = model_defaults["model"]
     effective_fallback = model_defaults["fallback_model"]
-    effective_cross_verify = bool(model_defaults["cross_verify"])
+    effective_cross_verify = bool(model_defaults["cross_verify"]) and mode == "swarm"
     verifier_model = model_defaults["verifier_model"]
     model = requested_model
     fallback_from = ""
@@ -1111,7 +1154,9 @@ def _execute_spawn(
     brief_doc = (
         f"# Task Brief: {title}\n\n"
         f"- **Task ID**: `{task_id}`\n"
-        f"- **Mode**: `{mode}`\n"
+        f"- **Mode**: `{mode}`"
+        + (f" (upgraded from `{mode_upgraded_from}` by `enforce_swarm`)" if mode_upgraded_from else "")
+        + "\n"
         f"- **Access**: `{access}`\n"
         f"- **Coordinator Model**: `{model}`"
         + (f" (fallback from `{fallback_from}` due to 429 cooldown)" if fallback_from else "")
@@ -1161,6 +1206,9 @@ def _execute_spawn(
             pulse_doc=pulse_doc,
             invariants_doc=inv_text,
             memory_doc=mem_text,
+            verifier_model=verifier_model if mode == "swarm" else "",
+            cross_verify=effective_cross_verify,
+            mode_upgraded_from=mode_upgraded_from,
         )
         remote_cid = f"remote:{execution_target}:{task_id}"
         meta = {
@@ -1179,6 +1227,9 @@ def _execute_spawn(
             "cwd": str(repo_root),
             "git_repo_root": str(git_repo_root) if git_repo_root else "",
             "mode": mode,
+            "enforce_swarm": enforce_swarm,
+            "mode_upgraded_from": mode_upgraded_from,
+            "allow_single": bool(allow_single),
             "access": access,
             "model": rinfo["remote_model"],
             "fallback_from": fallback_from,
@@ -1207,9 +1258,13 @@ def _execute_spawn(
             "remote_pid": rinfo["remote_pid"],
             "remote_task_dir": rinfo["remote_task_dir"],
             "mode": mode,
+            "enforce_swarm": enforce_swarm,
+            "mode_upgraded_from": mode_upgraded_from,
             "access": access,
             "model": rinfo["remote_model"],
             "fallback_from": fallback_from or None,
+            "verifier_model": verifier_model if mode == "swarm" else None,
+            "cross_verify": effective_cross_verify,
             "budgets": effective_budgets,
             "pulse_path": str(pulse_path),
             "drifted_files": (remote_probe or {}).get("drifted_files") or [],
@@ -1239,7 +1294,10 @@ def _execute_spawn(
     )
 
     conv_title = f"[Swarmer] {title}"
-    tags = ["swarmer", f"swarmer-{mode}", f"swarmer-{access}"]
+    if mode == "swarm":
+        tags = ["swarmer", "swarm", "swarmer-swarm", f"swarmer-{access}"]
+    else:
+        tags = ["swarmer", "swarmer-single", f"swarmer-{access}"]
     if resumed_from:
         tags.append("swarmer-resumed")
     req_body: dict[str, Any] = {
@@ -1274,6 +1332,9 @@ def _execute_spawn(
         "cwd": str(repo_root),
         "git_repo_root": str(git_repo_root) if git_repo_root else "",
         "mode": mode,
+        "enforce_swarm": enforce_swarm,
+        "mode_upgraded_from": mode_upgraded_from,
+        "allow_single": bool(allow_single),
         "access": access,
         "model": model,
         "fallback_from": fallback_from,
@@ -1305,6 +1366,8 @@ def _execute_spawn(
         "conversation_id": cid,
         "link": f"[{conv_title}](conversation://{cid})",
         "mode": mode,
+        "enforce_swarm": enforce_swarm,
+        "mode_upgraded_from": mode_upgraded_from,
         "access": access,
         "model": model,
         "fallback_from": fallback_from or None,
@@ -1353,6 +1416,28 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         repo_root = Path(args.cwd or os.getcwd()).resolve()
         cfg, _ = load_project_config(repo_root)
         try:
+            queued_mode_policy = resolve_mode_policy(
+                cfg,
+                cli_mode=args.mode,
+                allow_single=bool(args.allow_single),
+            )
+        except ValueError as exc:
+            print(
+                json.dumps(
+                    {"error": "invalid_mode_policy", "message": str(exc)},
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        if queued_mode_policy["mode_upgraded_from"] == "single":
+            print(
+                "[Swarmer] enforce_swarm=true: auto-upgraded mode from 'single' to 'swarm' "
+                "(pass --allow-single to override).",
+                file=sys.stderr,
+            )
+        try:
             queued_budgets = resolve_budget_policy(
                 cfg,
                 cli_max_runtime=args.max_runtime,
@@ -1376,7 +1461,10 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         task_id = make_task_id(args.title)
         spawn_spec = {
             "title": args.title,
-            "mode": args.mode,
+            "mode": queued_mode_policy["mode"],
+            "allow_single": bool(args.allow_single),
+            "enforce_swarm": bool(queued_mode_policy["enforce_swarm"]),
+            "mode_upgraded_from": queued_mode_policy["mode_upgraded_from"],
             "access": args.access,
             "raw_model": args.model,
             "raw_verifier_model": args.verifier_model,
@@ -1417,6 +1505,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         title=args.title,
         brief_text=brief_text,
         mode=args.mode,
+        allow_single=bool(args.allow_single),
         access=args.access,
         raw_model=args.model,
         raw_verifier_model=args.verifier_model,
@@ -1559,7 +1648,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
     rc = _execute_spawn(
         title=args.title or f"Resume: {old_meta['title']}",
         brief_text=combined_brief,
-        mode=args.mode or old_meta.get("mode", "swarm"),
+        mode=args.mode if args.mode is not None else old_meta.get("mode"),
+        allow_single=bool(args.allow_single),
         access=old_meta.get("access", "rw"),
         raw_model=args.model if args.model is not None else (old_meta.get("model") or None),
         raw_verifier_model=resume_verifier_model,
@@ -1621,6 +1711,10 @@ def cmd_complete(args: argparse.Namespace) -> int:
     snap = live_conversation_snapshot(cid)
     tokens = collect_total_tokens(cid, snap["workers"])
 
+    workers_count = int(tokens.get("workers_count") or 0)
+    swarm_workers_req = meta.get("mode") == "swarm"
+    swarm_workers_verified = (not swarm_workers_req) or (workers_count >= 1)
+
     cross_req = bool(meta.get("cross_verify"))
     expected_verifier = str(meta.get("verifier_model") or "")
     observed_worker_models = list(tokens.get("observed_worker_models") or [])
@@ -1657,7 +1751,26 @@ def cmd_complete(args: argparse.Namespace) -> int:
                 }
             )
 
-        # 3. Cross-verify worker model attestation
+        # 3. Swarm workers observed attestation (mode=swarm requires >= 1 worker)
+        if (
+            swarm_workers_req
+            and not args.allow_no_workers
+            and not args.allow_unverified
+            and not swarm_workers_verified
+        ):
+            contract_failures.append(
+                {
+                    "check": "swarm_no_workers_observed",
+                    "code": "swarm_no_workers_observed",
+                    "message": (
+                        "Task ran in mode=swarm but 0 swarm workers were observed. "
+                        "Spawn Swarm workers (and @verifier) before completing, or pass "
+                        "--allow-no-workers if genuinely unavoidable."
+                    ),
+                }
+            )
+
+        # 4. Cross-verify worker model attestation
         if cross_req and meta.get("mode") == "swarm" and not args.allow_unverified and not cross_verified:
             contract_failures.append(
                 {
@@ -1725,6 +1838,8 @@ def cmd_complete(args: argparse.Namespace) -> int:
         "dirty_files": dirty_files[:50],
         "actual_files_changed": actual_files_changed[:100],
         "claimed_files_changed": claimed_files,
+        "workers_count": workers_count,
+        "swarm_workers_verified": swarm_workers_verified,
         "cross_verify_requested": cross_req,
         "expected_verifier_model": expected_verifier if cross_req else "",
         "observed_worker_models": observed_worker_models,
@@ -1792,6 +1907,10 @@ def cmd_complete(args: argparse.Namespace) -> int:
         sha_span = f"`{base_sha[:9] or 'unborn'}..{head_sha[:9] or 'unborn'}` ({commits_added} commits)"
         att_bits.append(f"git={sha_span}")
         att_bits.append(f"dirty={len(dirty_files)}")
+    if swarm_workers_req:
+        att_bits.append(
+            f"swarm_workers={'PASS' if swarm_workers_verified else 'BYPASSED'} ({workers_count})"
+        )
     if cross_req:
         att_bits.append(
             f"cross_verify={'PASS' if cross_verified else 'BYPASSED'} ({expected_verifier})"
@@ -1911,25 +2030,72 @@ def cmd_complete(args: argparse.Namespace) -> int:
     return 0
 
 
+def _summarize_with_optional_path(conv_id: str, item: dict[str, Any] | None = None) -> dict[str, Any]:
+    explicit_raw = None
+    if isinstance(item, dict):
+        explicit_raw = item.get("transcript_path") or item.get("explicit_path")
+    explicit_path = Path(str(explicit_raw)) if explicit_raw else None
+    return summarize_transcript(conv_id, explicit_path=explicit_path)
+
+
+def _collect_active_background_info(
+    cid: str,
+    workers: list[dict[str, Any]],
+) -> dict[str, Any]:
+    all_tasks: set[str] = set()
+    latest_log_mtime = 0.0
+    if cid:
+        ctr = summarize_transcript(cid)
+        for tid in ctr.get("active_background_tasks") or []:
+            all_tasks.add(str(tid))
+        latest_log_mtime = max(latest_log_mtime, float(ctr.get("active_background_log_mtime") or 0.0))
+    for w in workers or []:
+        if not isinstance(w, dict):
+            continue
+        wid = str(w.get("id") or "")
+        if not wid:
+            continue
+        wtr = _summarize_with_optional_path(wid, w)
+        for tid in wtr.get("active_background_tasks") or []:
+            all_tasks.add(str(tid))
+        latest_log_mtime = max(latest_log_mtime, float(wtr.get("active_background_log_mtime") or 0.0))
+    return {"tasks": sorted(all_tasks), "latest_log_mtime": latest_log_mtime}
+
+
 def _compute_last_activity_ts(
     meta: dict[str, Any],
     snap: dict[str, Any],
     cid: str,
 ) -> tuple[float, float]:
     """Return `(last_activity_ts, latest_transcript_mtime)` without clamping to wait start."""
-    latest_mtime = float(summarize_transcript(cid).get("mtime") or 0.0) if cid else 0.0
+    latest_mtime = 0.0
+    bg_log_mtime = 0.0
+    if cid:
+        ctr = summarize_transcript(cid)
+        latest_mtime = float(ctr.get("mtime") or 0.0)
+        bg_log_mtime = max(bg_log_mtime, float(ctr.get("active_background_log_mtime") or 0.0))
     candidates: list[float] = [
         float(meta.get("created_ts") or 0.0),
         _parse_iso_ts(snap.get("coord_updated")),
         latest_mtime,
     ]
     for w in snap.get("workers") or []:
+        if not isinstance(w, dict):
+            continue
         wid = str(w.get("id") or "")
-        wm = float(summarize_transcript(wid).get("mtime") or 0.0) if wid else 0.0
+        wm = 0.0
+        if wid:
+            wtr = _summarize_with_optional_path(wid, w)
+            wm = float(wtr.get("mtime") or 0.0)
+            bg_log_mtime = max(bg_log_mtime, float(wtr.get("active_background_log_mtime") or 0.0))
         if wm > latest_mtime:
             latest_mtime = wm
         candidates.append(wm)
         candidates.append(_parse_iso_ts(w.get("updateTime")))
+    if bg_log_mtime > 0.0:
+        candidates.append(bg_log_mtime)
+        if bg_log_mtime > latest_mtime:
+            latest_mtime = bg_log_mtime
     return (max(candidates) if candidates else 0.0), latest_mtime
 
 
@@ -2426,6 +2592,24 @@ def _check_local_task_step(
     if stopped_path.exists():
         stopped = read_json(stopped_path) or {}
         return 4, _format_needs_attention(state["meta"], snap, stopped)
+
+    bg_info = _collect_active_background_info(cid, snap.get("workers") or [])
+    if bg_info["tasks"]:
+        state["all_idle_since"] = None
+        if stall_timeout > 0:
+            last_activity_ts, _ = _compute_last_activity_ts(state["meta"], snap, cid)
+            if last_activity_ts > 0.0:
+                age_s = max(0.0, time.time() - last_activity_ts)
+                if age_s >= stall_timeout:
+                    stalled_info = {
+                        "reason": "running_stalled_no_progress",
+                        "error_class": "stalled_or_permission_wait",
+                        "last_activity_age_s": round(age_s, 1),
+                        "stall_timeout_s": stall_timeout,
+                        "active_background_tasks": bg_info["tasks"],
+                    }
+                    return 4, _format_needs_attention(state["meta"], snap, stalled_info)
+        return None, ""
 
     _, latest_mtime = _compute_last_activity_ts(state["meta"], snap, cid)
     recent_activity = (
@@ -3608,6 +3792,9 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         link = None
     elif exec_target == "local" and cid:
         snap = live_conversation_snapshot(cid)
+        bg_info = _collect_active_background_info(cid, snap["workers"])
+        if bg_info["tasks"]:
+            snap["active_background_tasks"] = bg_info["tasks"]
         tr = summarize_transcript(cid)
         tokens = collect_total_tokens(cid, snap["workers"])
         link = f"[[Swarmer] {meta['title']}](conversation://{cid})"
@@ -3806,6 +3993,14 @@ def cmd_config(args: argparse.Namespace) -> int:
         bpol = resolve_auto_bootstrap_policy(cfg)
         ucfg = load_user_config()
         try:
+            mode_pol = resolve_mode_policy(cfg)
+        except ValueError as exc:
+            print(
+                json.dumps({"error": "invalid_mode_policy", "message": str(exc)}, indent=2, ensure_ascii=False),
+                file=sys.stderr,
+            )
+            return 2
+        try:
             bud = resolve_budget_policy(cfg, user_cfg=ucfg)
         except ValueError as exc:
             print(
@@ -3836,6 +4031,8 @@ def cmd_config(args: argparse.Namespace) -> int:
                         "auto_archive_on_resume": pol["auto_archive_on_resume"],
                         "auto_archive_keep_last": pol["auto_archive_keep_last"],
                         "auto_bootstrap_after_compact": bpol["auto_bootstrap_after_compact"],
+                        "default_mode": mode_pol["default_mode"],
+                        "enforce_swarm": mode_pol["enforce_swarm"],
                         "default_model": mdef["model"],
                         "default_fallback_model": mdef["fallback_model"],
                         "default_verifier_model": mdef["raw_verifier_model"],
@@ -3849,6 +4046,8 @@ def cmd_config(args: argparse.Namespace) -> int:
                     "sources": {
                         **pol["sources"],
                         "auto_bootstrap_after_compact": bpol["source"],
+                        "default_mode": mode_pol["sources"]["mode"],
+                        "enforce_swarm": mode_pol["sources"]["enforce_swarm"],
                         "default_model": mdef["sources"]["model"],
                         "default_fallback_model": mdef["sources"]["fallback_model"],
                         "default_verifier_model": mdef["sources"]["verifier_model"],
@@ -3909,6 +4108,27 @@ def cmd_config(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 2
+        elif key == "default_mode":
+            val_low = raw_val.lower()
+            if val_low not in VALID_MODES:
+                print(
+                    f"Error: default_mode must be one of {', '.join(VALID_MODES)}.",
+                    file=sys.stderr,
+                )
+                return 2
+            ucfg["default_mode"] = val_low
+        elif key == "enforce_swarm":
+            low = raw_val.lower()
+            if low in {"true", "1", "yes", "on"}:
+                ucfg["enforce_swarm"] = True
+            elif low in {"false", "0", "no", "off"}:
+                ucfg["enforce_swarm"] = False
+            else:
+                print(
+                    "Error: enforce_swarm must be a boolean (true/false/1/0/yes/no/on/off).",
+                    file=sys.stderr,
+                )
+                return 2
         elif key == "default_model":
             if not raw_val:
                 print("Error: default_model cannot be empty.", file=sys.stderr)
@@ -3946,8 +4166,8 @@ def cmd_config(args: argparse.Namespace) -> int:
         else:
             print(
                 "Error: unknown config key. Supported keys: auto_archive, auto_archive_on_resume, "
-                "auto_archive_keep_last, auto_bootstrap_after_compact, default_model, "
-                "default_fallback_model, default_verifier_model, default_cross_verify, "
+                "auto_archive_keep_last, auto_bootstrap_after_compact, default_mode, enforce_swarm, "
+                "default_model, default_fallback_model, default_verifier_model, default_cross_verify, "
                 "default_max_runtime, default_max_tokens, default_max_compactions, "
                 "default_budget_action.",
                 file=sys.stderr,
@@ -4632,7 +4852,32 @@ def cmd_chain_run(args: argparse.Namespace) -> int:
             return 2
         dry_steps = []
         for s in validated["steps"]:
-            step_copy = {k: v for k, v in s.items() if k not in {"brief", "budgets_overrides"}}
+            step_copy = {
+                k: v for k, v in s.items() if k not in {"brief", "budgets_overrides", "raw_mode_spec"}
+            }
+            try:
+                raw_step_mode = s["raw_mode_spec"] if "raw_mode_spec" in s else s.get("mode")
+                eff_step_mode = args.mode if args.mode is not None else raw_step_mode
+                eff_allow_single = bool(args.allow_single or s.get("allow_single", False))
+                step_mode_pol = resolve_mode_policy(
+                    proj_cfg_dry,
+                    cli_mode=eff_step_mode,
+                    allow_single=eff_allow_single,
+                )
+            except ValueError as exc:
+                print(
+                    json.dumps(
+                        {"ok": False, "exit_code": 2, "error": "invalid_mode_policy", "message": str(exc)},
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    file=sys.stderr,
+                )
+                return 2
+            step_copy["mode"] = step_mode_pol["mode"]
+            step_copy["allow_single"] = eff_allow_single
+            step_copy["enforce_swarm"] = step_mode_pol["enforce_swarm"]
+            step_copy["mode_upgraded_from"] = step_mode_pol["mode_upgraded_from"]
             step_copy["budgets"] = normalize_budgets_override(
                 s.get("budgets_overrides") or None,
                 base=resolved_chain_budgets,
@@ -4667,6 +4912,8 @@ def cmd_chain_run(args: argparse.Namespace) -> int:
         auto_merge=auto_merge_opt,
         merge_strategy=args.merge_strategy,
         on_dep_failure=args.on_dep_failure,
+        cli_mode=args.mode,
+        allow_single=bool(args.allow_single),
         cli_max_runtime=args.max_runtime,
         cli_max_tokens=args.max_tokens,
         cli_max_compactions=args.max_compactions,
@@ -4921,6 +5168,14 @@ def cmd_models(args: argparse.Namespace) -> int:
     repo_root = Path(getattr(args, "cwd", None) or os.getcwd()).resolve()
     cfg, _ = load_project_config(repo_root)
     mdef = resolve_model_defaults(cfg)
+    try:
+        mode_pol = resolve_mode_policy(cfg)
+    except ValueError as exc:
+        print(
+            json.dumps({"error": "invalid_mode_policy", "message": str(exc)}, indent=2, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        return 2
     print(
         json.dumps(
             {
@@ -4928,19 +5183,27 @@ def cmd_models(args: argparse.Namespace) -> int:
                 "default_verifier_model": DEFAULT_VERIFIER_MODEL,
                 "cross_verify_model": CROSS_VERIFIER_MODEL,
                 "defaults": {
+                    "default_mode": DEFAULT_USER_CONFIG.get("default_mode", "swarm"),
+                    "enforce_swarm": DEFAULT_USER_CONFIG.get("enforce_swarm", True),
                     "default_model": DEFAULT_MODEL,
                     "default_fallback_model": DEFAULT_USER_CONFIG.get("default_fallback_model", CROSS_VERIFIER_MODEL),
                     "default_verifier_model": DEFAULT_USER_CONFIG.get("default_verifier_model", ""),
                     "default_cross_verify": DEFAULT_USER_CONFIG.get("default_cross_verify", False),
                 },
                 "effective": {
+                    "default_mode": mode_pol["default_mode"],
+                    "enforce_swarm": mode_pol["enforce_swarm"],
                     "model": mdef["model"],
                     "fallback_model": mdef["fallback_model"],
                     "verifier_model": mdef["verifier_model"],
                     "raw_verifier_model": mdef["raw_verifier_model"],
                     "cross_verify": mdef["cross_verify"],
                 },
-                "sources": mdef["sources"],
+                "sources": {
+                    "default_mode": mode_pol["sources"]["mode"],
+                    "enforce_swarm": mode_pol["sources"]["enforce_swarm"],
+                    **mdef["sources"],
+                },
                 "aliases": MODEL_ALIASES,
             },
             indent=2,
@@ -5019,7 +5282,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--title", required=True, help="Short descriptive task title.")
     sp.add_argument("--brief", help="Self-contained task brief text.")
     sp.add_argument("--brief-file", help="Path to a markdown file containing the task brief.")
-    sp.add_argument("--mode", choices=["swarm", "single"], default="swarm")
+    sp.add_argument(
+        "--mode",
+        choices=["swarm", "single"],
+        default=None,
+        help="Execution mode (defaults to config default_mode, built-in: swarm).",
+    )
+    sp.add_argument(
+        "--allow-single",
+        action="store_true",
+        help="Allow mode=single even when enforce_swarm is true.",
+    )
     sp.add_argument("--access", choices=["rw", "ro"], default="rw")
     sp.add_argument("--model", default=None, help="Model ID or alias (defaults to config/built-in gemini-helium-xhigh).")
     sp.add_argument("--fallback-model", default=None, help="Fallback model if primary model is in 429 cooldown (\"none\" disables).")
@@ -5099,7 +5372,12 @@ def build_parser() -> argparse.ArgumentParser:
     rs.add_argument("--reuse-worktree", action="store_true", help="Reuse the previous task's existing git worktree.")
     rs.add_argument("--note", default="", help="Additional steering note for the continuation session.")
     rs.add_argument("--title", help="Override title for the resumed task.")
-    rs.add_argument("--mode", choices=["swarm", "single"], help="Override execution mode.")
+    rs.add_argument("--mode", choices=["swarm", "single"], default=None, help="Override execution mode.")
+    rs.add_argument(
+        "--allow-single",
+        action="store_true",
+        help="Allow mode=single even when enforce_swarm is true.",
+    )
     rs.add_argument("--model", default=None, help="Override model ID or alias.")
     rs.add_argument("--fallback-model", default=None, help="Fallback model if primary model is in 429 cooldown (\"none\" disables).")
     rs.add_argument("--no-fallback", action="store_true", help="Disable automatic 429 fallback model for this resumed task.")
@@ -5182,6 +5460,11 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--require-clean", action="store_true", help="Enforce clean git tree even outside a worktree.")
     cp.add_argument("--allow-dirty", action="store_true", help="Bypass dirty-tree / ro-mutation guards.")
     cp.add_argument("--allow-unverified", action="store_true", help="Bypass cross-verify worker model attestation.")
+    cp.add_argument(
+        "--allow-no-workers",
+        action="store_true",
+        help="Bypass mode=swarm workers_count >= 1 verification on complete --status ok.",
+    )
     cp.add_argument("--skip-gate", action="store_true", help="Bypass optional .swarmer.json complete_gate_cmd.")
     cp.set_defaults(func=cmd_complete)
 
@@ -5309,6 +5592,17 @@ def build_parser() -> argparse.ArgumentParser:
     ch_run.add_argument("--auto-merge", action="store_true", help="Auto-merge completed upstream worktree branches before downstream steps launch.")
     ch_run.add_argument("--merge-strategy", choices=list(VALID_MERGE_STRATEGIES), default=None, help="Override merge strategy (default, ff-only, squash).")
     ch_run.add_argument("--on-dep-failure", choices=list(VALID_ON_DEP_FAILURE), default=None, help="Override on-dep-failure policy (cancel, run).")
+    ch_run.add_argument(
+        "--mode",
+        choices=["swarm", "single"],
+        default=None,
+        help="Override execution mode for chain steps (defaults to step mode / config default_mode).",
+    )
+    ch_run.add_argument(
+        "--allow-single",
+        action="store_true",
+        help="Allow mode=single steps even when enforce_swarm is true.",
+    )
     ch_run.add_argument("--dry-run", action="store_true", help="Validate DAG and print layers/steps/budgets without launching tasks.")
     ch_run.add_argument("--wait", action="store_true", help="Wait for all chain steps to reach terminal state.")
     ch_run.add_argument("--poll", type=float, default=2.0, help="Poll interval seconds when --wait is set (default: 2).")

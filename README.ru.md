@@ -82,8 +82,8 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **Tier 0** | Прямой ответ в Мега-координаторе | мгновенно | Обсуждение, уточнение требований, архитектура, разбор отчётов |
 | **Tier 1** | `invoke_subagent` (`Gemini Helium XHigh`) | ~8–15 с | Точечные задачи (1–3 файла, багфикс, исследование) без захламления сайдбара |
-| **Tier 2A** | `swarmer.py spawn --mode single` | ~7–10 с | Самостоятельная задача в отдельной сессии без оверхеда Swarm |
-| **Tier 2B** | `swarmer.py spawn --mode swarm` | ~35–45 с | Крупные, многофайловые или параллельные фичи: координатор + воркеры + `@verifier` + Swarm UI |
+| **Tier 2A** | `swarmer.py spawn --mode single --allow-single` | ~7–10 с | Только по явному запросу или для тривиальной 1-шаговой проверки (`enforce_swarm: true` автоматически повышает `--mode single` до `swarm`) |
+| **Tier 2B** | `swarmer.py spawn --mode swarm` *(по умолчанию)* | ~35–45 с | По умолчанию для всех отдельных Tier 2 сессий: координатор + воркеры + `@verifier` + Swarm UI |
 | **Tier 2C** | `run_workflow` / `chain run --template` | по числу шагов | Массовые однотипные прогоны и многошаговые DAG-пайплайны с зависимостями и бюджетами |
 
 ---
@@ -96,26 +96,28 @@ flowchart TD
 - **4 вкладки**: `Tasks`, `Chains (DAG)`, `Templates` и `Memory & Ops` — работают поверх одного публичного инструмента `open_dashboard` для модели и 8 app-only инструментов (`visibility: ["app"]`): `app_refresh`, `app_inspect_task`, `app_run_doctor`, `app_merge_dry_run`, `app_cancel_task`, `app_cleanup_done`, `app_pin_invariant`, `app_unpin_invariant`.
 - Защищённый размер снимка (`MAX_PAYLOAD_BYTES = 650_000` при потолке ресурса `10 MiB`), лимиты отображения: до 50 задач, 20 цепочек, 20 записей памяти, 200 инвариантов и 10 обогащённых live-RPC записей.
 
-### 2. Шаблоны цепочек и DAG-пайплайны
+### 2. Swarm-first политика, шаблоны цепочек и DAG-пайплайны
+- **Swarm-first по умолчанию (`v1.7.0`):** `default_mode: "swarm"` и `enforce_swarm: true` включены из коробки (`CLI > .swarmer.json > user config > default`). Вызов `--mode single` в `spawn`, `resume` и `chain run` автоматически повышается до `swarm` (с записью `mode_upgraded_from: "single"` и тегом `"swarm"` рядом с `"swarmer-swarm"`), если явно не передан `--allow-single` (или `"allow_single": true` в шаге цепочки) либо не выключен `enforce_swarm`.
 - Отложенные зависимости `spawn --depends-on <id1,id2>` с `--auto-merge-deps`, `--merge-strategy default|ff-only|squash` и `--on-dep-failure cancel|run`: worktree и RPC не создаются до завершения upstream-задач.
-- Декларативные цепочки `chain run|status|list|wait|cancel` (JSON-файл или `-` для stdin): топологическая сортировка Кана по параллельным слоям, детекция циклов, атомарные `.launch.lock` и per-repo merge lock, автоматическая вставка секции `## Upstream Dependency Results` в brief downstream-задач.
+- Декларативные цепочки `chain run|status|list|wait|cancel` (JSON-файл или `-` для stdin, `--mode`, `--allow-single`): топологическая сортировка Кана по параллельным слоям, детекция циклов, атомарные `.launch.lock` и per-repo merge lock, автоматическая вставка секции `## Upstream Dependency Results` в brief downstream-задач.
 - Каскадное распространение сбоев (`dependency_failed`, `dependency_merge_failed`, `chain_runner_exited`) и автоматический повтор после истечения 429 cooldown (`exit 8`).
 - **4 встроенных шаблона** (`template list|show|render` и `chain run --template <name> --var KEY=VALUE`):
-  - `audit-fix-reaudit` (3 шага) — read-only аудит в swarm, фикс в worktree, повторный read-only аудит.
+  - `audit-fix-reaudit` (3 шага) — read-only аудит в swarm, фикс в worktree, повторный read-only аудит в `swarm`.
   - `fanout-integrate` (2 шага) — параллельный fan-out по списку `tracks` в отдельных worktree, затем авто-мердж и интеграция с кросс-верификацией.
-  - `plan-build-verify` (3 шага) — read-only план, сборка в swarm worktree, независимая проверка с авто-мерджем.
-  - `research-implement` (2 шага) — исследование в read-only single-режиме, затем реализация в изолированном swarm worktree с кросс-верификацией.
+  - `plan-build-verify` (3 шага) — read-only план (`allow_single: true`), сборка в swarm worktree, независимая проверка с авто-мерджем.
+  - `research-implement` (2 шага) — исследование в read-only single-режиме (`allow_single: true`), затем реализация в изолированном swarm worktree с кросс-верификацией.
 - Порядок разрешения шаблонов: `<cwd>/.swarmer/templates/<name>.json` → пользовательские шаблоны в `~/.local/state/swarmer/templates/` (с учётом `SWARMER_STATE_DIR` / `XDG_STATE_HOME`) → встроенные.
 
 ### 3. Бюджетные и stall-ограничители
 - Бюджеты задач и цепочек: `--max-runtime` (секунды), `--max-tokens` (активные `input+output` без `cache_read_tokens`), `--max-compactions`, `--budget-action warn|pause|cancel` (по умолчанию `pause`; числовые лимиты по умолчанию `0` — отключено).
 - Приоритет настроек: `CLI-флаг > .swarmer.json (budgets > default_max_*) > user config > built-in default`. При нарушении в режиме `pause`/`cancel` `wait` завершается с `exit 4` и классом ошибки `budget_limit`.
-- **Stall watchdog** в `wait --stall-timeout` (по умолчанию `600` с, `0` отключает): отслеживает реальную активность по координатору, воркерам и `mtime` транскриптов без привязки к старту `wait`. При застое возвращает `exit 4` (`stalled_or_permission_wait`), не убивая и не архивируя сессию.
+- **Stall watchdog** в `wait --stall-timeout` (по умолчанию `600` с, `0` отключает): отслеживает реальную активность по координатору, воркерам, `mtime` транскриптов и `mtime` логов активных фоновых команд без привязки к старту `wait`. При застое возвращает `exit 4` (`stalled_or_permission_wait`), не убивая и не архивируя сессию.
+- **Учёт фоновых задач в `wait` (`v1.7.0`):** отслеживает незавершённые `RUNNING` фоновые команды в транскриптах координатора и воркеров (игнорируя промежуточные уведомления `still running after`), исключая ложный `idle_no_report` во время длинных сборок/тестов, и показывает `active_background_tasks` в `inspect`.
 - Безопасный `cancel`: архивирует локальных воркеров и координатора вместо удаления транскриптов (`--keep-open` возвращает координатора в сайдбар), посылает `SIGTERM` удалённым процессам по SSH и защищает текущую сессию и завершённые `DONE`-задачи от случайной отмены без `--force`.
 
 ### 4. SHA-bound аттестация и безопасный мердж
-- Контракты завершения `DONE.json` (`schema_version: 1`) фиксируют `base_sha`, `head_sha` и реальный `git diff`.
-- Fail-closed проверки в `complete` (`exit 7`): блокировка при грязном worktree, мутации файлов в `--access ro`, пропущенном `--cross-verify` верификаторе (закреплённом на `gemini-4-neon-xhigh`) и падении `complete_gate_cmd`.
+- Контракты завершения `DONE.json` (`schema_version: 1`) фиксируют `base_sha`, `head_sha`, реальный `git diff`, `workers_count` и `swarm_workers_verified`.
+- Fail-closed проверки в `complete` (`exit 7`): блокировка при грязном worktree, мутации файлов в `--access ro`, `0` наблюдаемых воркерах в `mode=swarm` (`swarm_no_workers_observed`, обход только через `--allow-no-workers`), пропущенном `--cross-verify` верификаторе (закреплённом на `gemini-4-neon-xhigh`) и падении `complete_gate_cmd`.
 - Безопасный `merge`: `--dry-run` проверяет `commits_ahead`, `fast_forward_possible`, `diff_stat` и конфликты через `git merge-tree --write-tree` без изменения рабочего дерева и индекса. Поддерживает `--ff-only`, `--squash`, `--no-cleanup`, `--force`, автоматический откат при конфликте и авто-уборку worktree после успешного мерджа.
 
 ### 5. Автовосстановление после компакции и гигиена сайдбара
@@ -125,7 +127,7 @@ flowchart TD
 - Невытесняемые правила (`memory pin` → `invariants.md`), скользящая память (`memory.md`) и автоматически обновляемый `pulse.md` при каждом `spawn`.
 
 ### 6. Гибридные удалённые SSH-таргеты
-- Раздельные режимы `--compute-target` (локальная сессия + удалённый pre-flight/контекст) и `--target` (выполнение сессии на хосте через `agy -p --server` по SSH).
+- Раздельные режимы `--compute-target` (локальная сессия + удалённый pre-flight/контекст) и `--target` (выполнение сессии на хосте через `agy -p --server` по SSH с паритетом Swarm: `/swarm [SWARMER_TASK_ID=...]`, `verifier_model`/`cross_verify` и `mode_upgraded_from` в удалённом `meta.json`).
 - `targets` и `status --all-targets`: одним SSH-запросом проверяют load, RAM, диск, статус `agy server` и SHA-256 дрифт `sync_files`.
 - `targets sync <name>`: валидирует пути (защита от `..`, абсолютных путей, null-байтов и выхода через symlink), атомарно передаёт изменённые файлы по base64 с сохранением exec-бита (`0o755`/`0o644`) и повторно сверяет SHA-256.
 - Удалённая git-аттестация (`base_sha..head_sha`, учёт предсуществовавших грязных файлов в `--access ro`), авто-вытягивание `pull_artifacts` (лимит `20 MiB` на файл; отключается через `wait --no-pull`) и живой удалённый `inspect`.
@@ -232,6 +234,8 @@ python3 scripts/swarmer.py cleanup --done --dry-run
   "auto_archive_on_resume": true,
   "auto_archive_keep_last": 10,
   "auto_bootstrap_after_compact": true,
+  "default_mode": "swarm",
+  "enforce_swarm": true,
   "default_model": "gemini-helium-xhigh",
   "default_fallback_model": "gemini-4-neon-xhigh",
   "default_verifier_model": "",
@@ -283,19 +287,19 @@ python3 scripts/swarmer.py cleanup --done --dry-run
 
 ### Оркестрация
 ```bash
-python3 scripts/swarmer.py spawn --title "..." [--mode swarm|single] [--access rw|ro] [--worktree] [--model ...] [--fallback-model ...] [--no-fallback] [--verifier-model ...] [--cross-verify|--no-cross-verify] [--depends-on id1,id2] [--auto-merge-deps] [--merge-strategy default|ff-only|squash] [--on-dep-failure cancel|run] [--compute-target NAME] [--target NAME] [--max-runtime S] [--max-tokens N] [--max-compactions N] [--budget-action warn|pause|cancel] [--auto-archive ok|all|off] [--keep-open] [--strict-sync] [--skip-preflight] [--force] --brief "..."
+python3 scripts/swarmer.py spawn --title "..." [--mode swarm|single] [--allow-single] [--access rw|ro] [--worktree] [--model ...] [--fallback-model ...] [--no-fallback] [--verifier-model ...] [--cross-verify|--no-cross-verify] [--depends-on id1,id2] [--auto-merge-deps] [--merge-strategy default|ff-only|squash] [--on-dep-failure cancel|run] [--compute-target NAME] [--target NAME] [--max-runtime S] [--max-tokens N] [--max-compactions N] [--budget-action warn|pause|cancel] [--auto-archive ok|all|off] [--keep-open] [--strict-sync] [--skip-preflight] [--force] --brief "..."
 python3 scripts/swarmer.py wait <task_id> [task_id2 ...] [--any] [--poll 2] [--timeout 3600] [--stall-timeout 600] [--archive-wait 15] [--idle-grace S] [--no-archive] [--no-pull] [--max-runtime S] [--max-tokens N] [--max-compactions N] [--budget-action warn|pause|cancel]
 python3 scripts/swarmer.py cancel <task_id> [--reason "..."] [--keep-open] [--force]
 python3 scripts/swarmer.py merge <task_id> [--ff-only | --squash] [--no-cleanup] [--dry-run] [--force]
-python3 scripts/swarmer.py complete <task_id> --status ok|partial|blocked|failed --summary "..." [--verification "..."] [--files "a,b"] [--decisions "..."] [--open-questions "..."] [--report-file PATH] [--archive|--no-archive] [--require-clean] [--allow-dirty] [--allow-unverified] [--skip-gate]
-python3 scripts/swarmer.py resume <task_id> [--reuse-worktree] [--note "..."] [--title "..."] [--mode swarm|single] [--model ...] [--fallback-model ...] [--no-fallback] [--verifier-model ...] [--cross-verify|--no-cross-verify] [--compute-target NAME] [--target NAME] [--auto-archive ok|all|off] [--keep-open] [--keep-old] [--skip-preflight] [--force]
+python3 scripts/swarmer.py complete <task_id> --status ok|partial|blocked|failed --summary "..." [--verification "..."] [--files "a,b"] [--decisions "..."] [--open-questions "..."] [--report-file PATH] [--archive|--no-archive] [--require-clean] [--allow-dirty] [--allow-unverified] [--allow-no-workers] [--skip-gate]
+python3 scripts/swarmer.py resume <task_id> [--reuse-worktree] [--note "..."] [--title "..."] [--mode swarm|single] [--allow-single] [--model ...] [--fallback-model ...] [--no-fallback] [--verifier-model ...] [--cross-verify|--no-cross-verify] [--compute-target NAME] [--target NAME] [--auto-archive ok|all|off] [--keep-open] [--keep-old] [--skip-preflight] [--force]
 python3 scripts/swarmer.py cleanup [task_id] [--done] [--dry-run] [--force] [--all-projects]
 ```
 
 ### Цепочки и шаблоны
 ```bash
-python3 scripts/swarmer.py chain run <spec.json|-> [--auto-merge] [--merge-strategy default|ff-only|squash] [--on-dep-failure cancel|run] [--max-runtime S] [--max-tokens N] [--max-compactions N] [--budget-action warn|pause|cancel] [--dry-run] [--wait] [--no-archive] [--no-pull]
-python3 scripts/swarmer.py chain run --template <name> [--var KEY=VALUE ...] [--auto-merge] [--merge-strategy default|ff-only|squash] [--on-dep-failure cancel|run] [--max-runtime S] [--max-tokens N] [--max-compactions N] [--budget-action warn|pause|cancel] [--dry-run] [--wait]
+python3 scripts/swarmer.py chain run <spec.json|-> [--mode swarm|single] [--allow-single] [--auto-merge] [--merge-strategy default|ff-only|squash] [--on-dep-failure cancel|run] [--max-runtime S] [--max-tokens N] [--max-compactions N] [--budget-action warn|pause|cancel] [--dry-run] [--wait] [--no-archive] [--no-pull]
+python3 scripts/swarmer.py chain run --template <name> [--var KEY=VALUE ...] [--mode swarm|single] [--allow-single] [--auto-merge] [--merge-strategy default|ff-only|squash] [--on-dep-failure cancel|run] [--max-runtime S] [--max-tokens N] [--max-compactions N] [--budget-action warn|pause|cancel] [--dry-run] [--wait]
 python3 scripts/swarmer.py chain status <chain_id>
 python3 scripts/swarmer.py chain list [--limit N] [--all-projects] [--cwd DIR] [--project-id ID]
 python3 scripts/swarmer.py chain wait <chain_id> [--poll 2] [--timeout 3600] [--stall-timeout 600] [--archive-wait 20] [--idle-grace S] [--no-archive] [--no-pull]
@@ -347,7 +351,7 @@ swarmer/
 ├── README.ru.md               # Документация (Русский)
 ├── CHANGELOG.md               # История релизов
 ├── CONTRIBUTING.md            # Гайд для контрибьюторов и сборка дашборда
-├── plugin.json                # Манифест плагина Antigravity v1.6.0
+├── plugin.json                # Манифест плагина Antigravity v1.7.0
 ├── hooks.json                 # Хуки жизненного цикла (Stop + PreInvocation)
 ├── mcp_config.json            # Конфигурация MCP-сервера Swarmer Mission Control
 ├── assets/
@@ -384,5 +388,5 @@ swarmer/
 ## Контрибьютинг и лицензия
 
 - Как устроен проект, как запускать полный набор проверок и пересобирать `assets/dashboard.html`, описано в [`CONTRIBUTING.md`](CONTRIBUTING.md).
-- Хронология изменений по версиям `v1.1.0`–`v1.6.0` — в [`CHANGELOG.md`](CHANGELOG.md).
+- Хронология изменений по версиям `v1.1.0`–`v1.7.0` — в [`CHANGELOG.md`](CHANGELOG.md).
 - Проект распространяется под лицензией **MIT** — подробности в [`LICENSE`](LICENSE).

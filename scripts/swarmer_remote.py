@@ -1086,6 +1086,9 @@ def spawn_remote_task(
     pulse_doc: str,
     invariants_doc: str,
     memory_doc: str,
+    verifier_model: str = "",
+    cross_verify: bool = False,
+    mode_upgraded_from: str | None = None,
 ) -> dict[str, Any]:
     """Stage context files and launch a detached `agy -p --server` turn on the remote host."""
     ssh_host = str(target_cfg["ssh"])
@@ -1099,23 +1102,54 @@ def spawn_remote_task(
     agy_bin = str(rspawn.get("agy_bin") or "")
     dangerously_skip = bool(rspawn.get("dangerously_skip_permissions", False))
 
+    eff_verifier_model = (verifier_model or model) if mode == "swarm" else ""
+    eff_cross_verify = bool(cross_verify) if mode == "swarm" else False
+
     files = {"brief.md": brief_doc, "pulse.md": pulse_doc}
     if invariants_doc:
         files["invariants.md"] = invariants_doc
     if memory_doc:
         files["memory.md"] = memory_doc
 
+    header_line = (
+        f"/swarm [SWARMER_TASK_ID={task_id}] {title}"
+        if mode == "swarm"
+        else f"[SWARMER_TASK_ID={task_id}] {title}"
+    )
     prompt_lines = [
-        f"[SWARMER_REMOTE_TASK_ID={task_id}] {title}",
+        header_line,
         "",
         "You are executing an isolated task dispatched by the local Swarmer Mega-Coordinator.",
+        f"- Remote Task ID: `{task_id}`",
         f"- Access: `{access}`" + (" (READ-ONLY: do NOT modify project files)" if access == "ro" else ""),
-        f"- Requested Mode: `{mode}`",
-        "",
-        "## Live Workspace Pulse",
-        pulse_doc.strip(),
-        "",
+        f"- Requested Mode: `{mode}`"
+        + (f" (auto-upgraded from `{mode_upgraded_from}` by enforce_swarm)" if mode_upgraded_from else ""),
     ]
+    if mode == "swarm":
+        cv_note = (
+            f" Cross-model verification is REQUIRED: `@verifier` MUST run on `{eff_verifier_model}`."
+            if eff_cross_verify
+            else ""
+        )
+        prompt_lines.append(
+            f"- **EXECUTION MODE**: `swarm` (explicitly authorized by Swarmer). "
+            f"Set swarm title, load `swarm_pane` if available, split into clean non-overlapping Swarm workers, "
+            f"and include a `@verifier` worker (model: `{eff_verifier_model}`).{cv_note} "
+            "When run via Swarmer, `complete --status ok` mechanically checks `workers_count >= 1`. "
+            "Land/merge all worker changes BEFORE calling `swarm(action='kill')`."
+        )
+    else:
+        prompt_lines.append(
+            "- **EXECUTION MODE**: `single` (focused direct execution without spawning a swarm)."
+        )
+    prompt_lines.extend(
+        [
+            "",
+            "## Live Workspace Pulse",
+            pulse_doc.strip(),
+            "",
+        ]
+    )
     if invariants_doc:
         prompt_lines.extend(["## Pinned Project Invariants", invariants_doc.strip(), ""])
     if memory_doc:
@@ -1133,6 +1167,10 @@ def spawn_remote_task(
         "task_id": task_id,
         "remote_cwd": remote_cwd,
         "remote_git_repo": str(target_cfg.get("remote_git_repo") or ""),
+        "mode": mode,
+        "mode_upgraded_from": mode_upgraded_from,
+        "verifier_model": eff_verifier_model,
+        "cross_verify": eff_cross_verify,
         "access": access,
         "agy_bin": agy_bin,
         "model": agy_model,
@@ -1163,6 +1201,10 @@ def spawn_remote_task(
         "remote_task_dir": launched.get("remote_task_dir"),
         "remote_model": agy_model,
         "remote_agy_mode": default_agy_mode,
+        "mode": mode,
+        "mode_upgraded_from": mode_upgraded_from,
+        "verifier_model": eff_verifier_model,
+        "cross_verify": eff_cross_verify,
     }
 
 

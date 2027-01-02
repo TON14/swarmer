@@ -28,6 +28,7 @@ from swarmer_common import (
     read_json,
     resolve_archive_policy,
     resolve_budget_policy,
+    resolve_mode_policy,
     resolve_model_defaults,
     resolve_project_identity,
     tasks_dir,
@@ -169,6 +170,8 @@ def _build_bootstrap_markdown(digest: dict[str, Any], limit: int) -> str:
     lines: list[str] = [
         f"# Swarmer Bootstrap (`{digest['project_key']}`)",
         (
+            f"Mode: `{cfg.get('default_mode', DEFAULT_USER_CONFIG['default_mode'])}` "
+            f"(enforce_swarm=`{cfg.get('enforce_swarm', DEFAULT_USER_CONFIG['enforce_swarm'])}`) | "
             f"Model: `{cfg['default_model']}` | Fallback: `{cfg['default_fallback_model'] or 'none'}` | "
             f"Cross-verify: `{cfg['default_cross_verify']}` | "
             f"Auto-archive: `{cfg['auto_archive']}` (keep_last={cfg['auto_archive_keep_last']})"
@@ -356,7 +359,16 @@ def build_bootstrap_digest(
         bpol = resolve_budget_policy(cfg)
     except ValueError:
         bpol = bpol_default
+    try:
+        mode_policy = resolve_mode_policy(cfg)
+    except ValueError:
+        mode_policy = {
+            "default_mode": str(DEFAULT_USER_CONFIG["default_mode"]),
+            "enforce_swarm": bool(DEFAULT_USER_CONFIG["enforce_swarm"]),
+        }
     effective_config = {
+        "default_mode": mode_policy["default_mode"],
+        "enforce_swarm": mode_policy["enforce_swarm"],
         "default_model": mdef["model"],
         "default_fallback_model": mdef["fallback_model"],
         "default_verifier_model": mdef["verifier_model"],

@@ -56,6 +56,7 @@ BUILTIN_TEMPLATES: dict[str, dict[str, Any]] = {
                 "id": "research",
                 "title": "Research: {{goal}}",
                 "mode": "single",
+                "allow_single": True,
                 "access": "ro",
                 "worktree": False,
                 "brief": (
@@ -111,6 +112,7 @@ BUILTIN_TEMPLATES: dict[str, dict[str, Any]] = {
                 "id": "plan",
                 "title": "Plan: {{goal}}",
                 "mode": "single",
+                "allow_single": True,
                 "access": "ro",
                 "worktree": False,
                 "brief": (
@@ -214,7 +216,7 @@ BUILTIN_TEMPLATES: dict[str, dict[str, Any]] = {
     },
     "audit-fix-reaudit": {
         "name": "audit-fix-reaudit",
-        "description": "Audit in read-only swarm mode, apply fixes in a worktree, then run a final read-only single-session re-audit.",
+        "description": "Audit in read-only swarm mode, apply fixes in a worktree, then run a final read-only swarm re-audit with cross-verification.",
         "params": {
             "goal": {
                 "required": True,
@@ -268,7 +270,7 @@ BUILTIN_TEMPLATES: dict[str, dict[str, Any]] = {
                 "id": "reaudit",
                 "title": "Re-audit: {{goal}}",
                 "depends_on": ["fix"],
-                "mode": "single",
+                "mode": "swarm",
                 "access": "ro",
                 "cross_verify": True,
                 "auto_merge_deps": True,

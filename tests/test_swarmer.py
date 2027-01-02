@@ -272,6 +272,7 @@ class TestSwarmerV11(unittest.TestCase):
                     "Inner repo feature",
                     "--mode",
                     "single",
+                    "--allow-single",
                     "--worktree",
                     "--cwd",
                     str(self.workspace),
@@ -353,6 +354,7 @@ class TestSwarmerV11(unittest.TestCase):
                     "Audit inner repo",
                     "--mode",
                     "single",
+                    "--allow-single",
                     "--access",
                     "ro",
                     "--cwd",
@@ -423,6 +425,7 @@ class TestSwarmerV11(unittest.TestCase):
                     "Custom WT",
                     "--mode",
                     "single",
+                    "--allow-single",
                     "--worktree",
                     "--force",
                     "--cwd",
@@ -497,6 +500,7 @@ class TestSwarmerV11(unittest.TestCase):
                     "Fix engine",
                     "--mode",
                     "single",
+                    "--allow-single",
                     "--worktree",
                     "--cwd",
                     str(self.workspace),
@@ -615,7 +619,7 @@ class TestSwarmerV11(unittest.TestCase):
             swarmer, "conversation_rpc", return_value={"conversation": {"id": "c-pulse-1"}}
         ) as rpc_mock:
             rc_sp, out_sp, _ = _run_cli(
-                ["spawn", "--title", "Pulse check", "--mode", "single", "--cwd", str(self.workspace), "--brief", "Check"]
+                ["spawn", "--title", "Pulse check", "--mode", "single", "--allow-single", "--cwd", str(self.workspace), "--brief", "Check"]
             )
             self.assertEqual(rc_sp, 0)
             info = json.loads(out_sp)
@@ -715,6 +719,7 @@ class TestSwarmerV11(unittest.TestCase):
                         "Compute offload",
                         "--mode",
                         "single",
+                        "--allow-single",
                         "--compute-target",
                         "cloud-1",
                         "--cwd",
@@ -756,6 +761,7 @@ class TestSwarmerV11(unittest.TestCase):
                     "Remote job",
                     "--mode",
                     "single",
+                    "--allow-single",
                     "--target",
                     "cloud-1",
                     "--cwd",
@@ -978,7 +984,7 @@ class TestSwarmerV11(unittest.TestCase):
 
         with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc):
             rc_sp, out_sp, _ = _run_cli(
-                ["spawn", "--title", "Auto archive me", "--mode", "single", "--cwd", str(self.workspace), "--brief", "do x"]
+                ["spawn", "--title", "Auto archive me", "--mode", "single", "--allow-single", "--cwd", str(self.workspace), "--brief", "do x"]
             )
             self.assertEqual(rc_sp, 0)
             tid = json.loads(out_sp)["task_id"]
@@ -1020,7 +1026,7 @@ class TestSwarmerV11(unittest.TestCase):
 
         with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc_multi):
             _, o_keep, _ = _run_cli(
-                ["spawn", "--title", "Keep open", "--mode", "single", "--keep-open", "--cwd", str(self.workspace), "--brief", "x"]
+                ["spawn", "--title", "Keep open", "--mode", "single", "--allow-single", "--keep-open", "--cwd", str(self.workspace), "--brief", "x"]
             )
             t_keep = json.loads(o_keep)["task_id"]
             _run_cli(["complete", t_keep, "--status", "ok", "--summary", "ok"])
@@ -1028,7 +1034,7 @@ class TestSwarmerV11(unittest.TestCase):
             self.assertEqual(archived_calls, [])
 
             _, o_noar, _ = _run_cli(
-                ["spawn", "--title", "No archive on complete", "--mode", "single", "--cwd", str(self.workspace), "--brief", "x"]
+                ["spawn", "--title", "No archive on complete", "--mode", "single", "--allow-single", "--cwd", str(self.workspace), "--brief", "x"]
             )
             t_noar = json.loads(o_noar)["task_id"]
             _run_cli(["complete", t_noar, "--status", "ok", "--no-archive", "--summary", "ok"])
@@ -1036,7 +1042,7 @@ class TestSwarmerV11(unittest.TestCase):
             self.assertEqual(archived_calls, [])
 
             _, o_blk, _ = _run_cli(
-                ["spawn", "--title", "Blocked task", "--mode", "single", "--cwd", str(self.workspace), "--brief", "x"]
+                ["spawn", "--title", "Blocked task", "--mode", "single", "--allow-single", "--cwd", str(self.workspace), "--brief", "x"]
             )
             t_blk = json.loads(o_blk)["task_id"]
             _run_cli(["complete", t_blk, "--status", "blocked", "--summary", "stuck"])
@@ -1052,7 +1058,7 @@ class TestSwarmerV11(unittest.TestCase):
             tids = []
             for i in range(3):
                 _, oo, _ = _run_cli(
-                    ["spawn", "--title", f"KeepLast {i}", "--mode", "single", "--cwd", str(self.workspace), "--brief", "x"]
+                    ["spawn", "--title", f"KeepLast {i}", "--mode", "single", "--allow-single", "--cwd", str(self.workspace), "--brief", "x"]
                 )
                 info = json.loads(oo)
                 # Ensure distinct ascending created_ts
@@ -1243,6 +1249,7 @@ class TestSwarmerWave1(unittest.TestCase):
                     title,
                     "--mode",
                     "single",
+                    "--allow-single",
                     "--worktree",
                     "--cwd",
                     str(self.workspace),
@@ -2150,6 +2157,7 @@ class TestSwarmerWave1(unittest.TestCase):
                     "No fallback",
                     "--mode",
                     "single",
+                    "--allow-single",
                     "--no-fallback",
                     "--cwd",
                     str(self.workspace),
@@ -3352,7 +3360,7 @@ print(json.dumps({{"conversation_id": "rem-c2", "result": "ro check"}}))
     def test_ci_workflow_and_plugin_manifest_v13(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         plugin = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.6.1")
+        self.assertEqual(plugin["version"], "1.7.0")
         self.assertEqual(plugin["author"], "TON14")
         self.assertIsInstance(plugin["suggestedPrompts"], list)
         self.assertEqual(len(plugin["suggestedPrompts"]), 3)
@@ -3391,8 +3399,11 @@ print(json.dumps({{"conversation_id": "rem-c2", "result": "ro check"}}))
             "ui://swarmer/dashboard.html",
             "text/html;profile=mcp-app",
             "stdlib_module_names",
+            'expected_version = json.loads(pathlib.Path("plugin.json").read_text(encoding="utf-8"))["version"]',
+            'assert init_res["serverInfo"]["version"] == expected_version',
         ):
             self.assertIn(token, ci_text)
+        self.assertNotIn('init_res["serverInfo"]["version"] == "1.6.0"', ci_text)
 
         # Verify help exits cleanly for both `targets` and `targets sync`
         for help_argv in (["targets", "--help"], ["targets", "sync", "--help"]):
@@ -4569,6 +4580,7 @@ class TestSwarmerChains(unittest.TestCase):
             title,
             "--mode",
             "single",
+            "--allow-single",
             "--worktree",
             "--cwd",
             str(self.workspace),
@@ -4682,6 +4694,7 @@ class TestSwarmerChains(unittest.TestCase):
                     "Queued feature",
                     "--mode",
                     "single",
+                    "--allow-single",
                     "--worktree",
                     "--depends-on",
                     "t-dep-live,t-dep-live",
@@ -4746,6 +4759,7 @@ class TestSwarmerChains(unittest.TestCase):
                     "Downstream E2E",
                     "--mode",
                     "single",
+                    "--allow-single",
                     "--worktree",
                     "--depends-on",
                     up_id,
@@ -4888,6 +4902,7 @@ class TestSwarmerChains(unittest.TestCase):
                 "Fallback reporter",
                 "--mode",
                 "single",
+                "--allow-single",
                 "--depends-on",
                 "t-prop-a",
                 "--on-dep-failure",
@@ -4931,6 +4946,7 @@ class TestSwarmerChains(unittest.TestCase):
                 "Blocked downstream",
                 "--mode",
                 "single",
+                "--allow-single",
                 "--depends-on",
                 up["task_id"],
                 "--auto-merge-deps",
@@ -6121,11 +6137,13 @@ class TestSwarmerTemplatesAndBudgets(unittest.TestCase):
         # Verify step attributes across key built-ins
         ri = {s["id"]: s for s in swarmer_templates.render_template("research-implement", {"goal": "G"})["steps"]}
         self.assertEqual((ri["research"]["mode"], ri["research"]["access"], ri["research"]["worktree"]), ("single", "ro", False))
+        self.assertIs(ri["research"]["allow_single"], True)
         self.assertEqual((ri["implement"]["mode"], ri["implement"]["access"], ri["implement"]["worktree"], ri["implement"]["cross_verify"]), ("swarm", "rw", True, True))
         self.assertEqual(ri["implement"]["on_dep_failure"], "cancel")
 
         pbv = {s["id"]: s for s in swarmer_templates.render_template("plan-build-verify", {"goal": "G"})["steps"]}
         self.assertEqual((pbv["plan"]["mode"], pbv["plan"]["access"]), ("single", "ro"))
+        self.assertIs(pbv["plan"]["allow_single"], True)
         self.assertEqual((pbv["build"]["mode"], pbv["build"]["access"], pbv["build"]["worktree"]), ("swarm", "rw", True))
         self.assertTrue(pbv["verify"]["auto_merge_deps"])
         self.assertTrue(pbv["verify"]["cross_verify"])
@@ -6134,7 +6152,7 @@ class TestSwarmerTemplatesAndBudgets(unittest.TestCase):
         afr = {s["id"]: s for s in swarmer_templates.render_template("audit-fix-reaudit", {"goal": "G"})["steps"]}
         self.assertEqual((afr["audit"]["mode"], afr["audit"]["access"], afr["audit"]["worktree"]), ("swarm", "ro", False))
         self.assertEqual((afr["fix"]["mode"], afr["fix"]["access"], afr["fix"]["worktree"]), ("swarm", "rw", True))
-        self.assertEqual((afr["reaudit"]["mode"], afr["reaudit"]["access"], afr["reaudit"]["auto_merge_deps"]), ("single", "ro", True))
+        self.assertEqual((afr["reaudit"]["mode"], afr["reaudit"]["access"], afr["reaudit"]["auto_merge_deps"]), ("swarm", "ro", True))
 
         # Custom tracks including whitespace and duplicate slug dedup
         fi_custom = swarmer_templates.render_template(
@@ -6523,6 +6541,7 @@ class TestSwarmerTemplatesAndBudgets(unittest.TestCase):
                     "Zero override",
                     "--mode",
                     "single",
+                    "--allow-single",
                     "--max-tokens",
                     "0",
                     "--cwd",
@@ -7546,7 +7565,7 @@ class TestSwarmerMcpDashboard(unittest.TestCase):
         self.assertEqual(init_res["protocolVersion"], "2025-06-18")
         self.assertEqual(init_res["capabilities"], {"tools": {}, "resources": {}})
         self.assertEqual(init_res["serverInfo"]["name"], "swarmer-dashboard")
-        self.assertEqual(init_res["serverInfo"]["version"], "1.6.1")
+        self.assertEqual(init_res["serverInfo"]["version"], "1.7.0")
 
         self.assertEqual(parsed[1]["result"], {})
         tools = parsed[2]["result"]["tools"]
@@ -7748,7 +7767,7 @@ class TestSwarmerMcpDashboard(unittest.TestCase):
         summary_lines = open_res["content"][0]["text"].splitlines()
         self.assertLessEqual(len(summary_lines), 12)
         snap = open_res["structuredContent"]
-        self.assertEqual(snap["version"], "1.6.1")
+        self.assertEqual(snap["version"], "1.7.0")
         self.assertTrue(snap["scope"]["all_projects"])
         self.assertEqual({t["task_id"] for t in snap["tasks"]}, {"t-a-done", "t-b-run"})
 
@@ -8313,13 +8332,13 @@ class TestSwarmerMultiRootIsolation(unittest.TestCase):
 
         with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc):
             rc_sp_p, out_sp_p, err_sp_p = _run_cli(
-                ["spawn", "--title", "Primary task", "--mode", "single", "--cwd", str(self.primary), "--brief", "work primary"]
+                ["spawn", "--title", "Primary task", "--mode", "single", "--allow-single", "--cwd", str(self.primary), "--brief", "work primary"]
             )
             self.assertEqual(rc_sp_p, 0, msg=err_sp_p)
             tid_p = json.loads(out_sp_p)["task_id"]
 
             rc_sp_s, out_sp_s, err_sp_s = _run_cli(
-                ["spawn", "--title", "Secondary task", "--mode", "single", "--cwd", str(self.secondary), "--brief", "work secondary"]
+                ["spawn", "--title", "Secondary task", "--mode", "single", "--allow-single", "--cwd", str(self.secondary), "--brief", "work secondary"]
             )
             self.assertEqual(rc_sp_s, 0, msg=err_sp_s)
             tid_s = json.loads(out_sp_s)["task_id"]
@@ -8354,7 +8373,7 @@ class TestSwarmerMultiRootIsolation(unittest.TestCase):
             # Resume secondary task even when SWARMER_PRIMARY_WORKSPACE points to secondary -> preserves sec_pkey.
             with mock.patch.dict(os.environ, {"SWARMER_PRIMARY_WORKSPACE": str(self.secondary)}):
                 rc_res_s, out_res_s, err_res_s = _run_cli(
-                    ["resume", tid_s, "--keep-old", "--note", "follow up"]
+                    ["resume", tid_s, "--allow-single", "--keep-old", "--note", "follow up"]
                 )
             self.assertEqual(rc_res_s, 0, msg=err_res_s)
             tid_s2 = json.loads(out_res_s)["task_id"]
@@ -8516,6 +8535,935 @@ class TestSwarmerMultiRootIsolation(unittest.TestCase):
         injected = json.loads(out_rec.getvalue())["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("Secondary hook rule", injected)
         self.assertNotIn("Primary hook rule", injected)
+
+
+class TestSwarmerV17SwarmEnforceAndIdleFix(unittest.TestCase):
+    """Comprehensive tests for Swarmer v1.7.0 swarm enforcement, remote parity, and background-task idle fix."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.state_dir = self.root / "state"
+        self.app_data = self.root / "appdata"
+        self.workspace = self.root / "ws"
+        self.workspace.mkdir(parents=True)
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "SWARMER_STATE_DIR": str(self.state_dir),
+                "SWARMER_NO_DETACH": "1",
+                "SWARMER_PRIMARY_WORKSPACE": str(self.workspace),
+                "ANTIGRAVITY_APP_DATA_DIR": str(self.app_data),
+                "ANTIGRAVITY_PROJECT_ID": "proj-v17",
+                "ANTIGRAVITY_CONVERSATION_ID": "coord-v17",
+                "ANTIGRAVITY_LS_ADDRESS": "localhost:9999",
+                "ANTIGRAVITY_CSRF_TOKEN": "test-token",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+        self.loadavg_patch = mock.patch("os.getloadavg", return_value=(0.5, 0.5, 0.5))
+        self.loadavg_patch.start()
+
+    def tearDown(self) -> None:
+        self.loadavg_patch.stop()
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def _create_task(
+        self,
+        task_id: str,
+        conv_id: str,
+        *,
+        title: str = "Task v17",
+        mode: str = "swarm",
+        extra_meta: dict | None = None,
+    ) -> Path:
+        tdir = self.state_dir / "tasks" / task_id
+        tdir.mkdir(parents=True, exist_ok=True)
+        meta: dict = {
+            "schema_version": 1,
+            "task_id": task_id,
+            "title": title,
+            "conversation_id": conv_id,
+            "execution_target": "local",
+            "project_id": "proj-v17",
+            "project_key": "proj-v17",
+            "cwd": str(self.workspace),
+            "mode": mode,
+            "access": "rw",
+            "model": "gemini-helium-xhigh",
+            "created_ts": time.time(),
+            "created_at": swarmer_common.now_iso(),
+        }
+        if extra_meta:
+            meta.update(extra_meta)
+        swarmer.atomic_write_json(tdir / "meta.json", meta)
+        if conv_id:
+            swarmer.atomic_write_json(
+                self.state_dir / "by_conv" / f"{conv_id}.json",
+                {"task_id": task_id, "task_dir": str(tdir)},
+            )
+        return tdir
+
+    def test_enforce_swarm_spawn_upgrade_tags_and_allow_single(self) -> None:
+        captured: list[dict] = []
+        seq = {"n": 0}
+
+        def fake_rpc(method: str, body: dict) -> dict:
+            if method == "CreateConversation":
+                seq["n"] += 1
+                captured.append(body)
+                return {"conversation": {"id": f"c-enf-{seq['n']}"}}
+            return {"conversations": []}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc):
+            # 1. Default omitted --mode launches swarm with explicit "swarm" + "swarmer-swarm" tags
+            rc0, out0, err0 = _run_cli(
+                ["spawn", "--title", "Default mode", "--cwd", str(self.workspace), "--brief", "do work"]
+            )
+            self.assertEqual(rc0, 0, msg=err0)
+            info0 = json.loads(out0)
+            self.assertEqual(info0["mode"], "swarm")
+            self.assertTrue(info0["enforce_swarm"])
+            self.assertIsNone(info0["mode_upgraded_from"])
+            self.assertIn("swarm", captured[0]["tags"])
+            self.assertIn("swarmer-swarm", captured[0]["tags"])
+            self.assertNotIn("swarmer-single", captured[0]["tags"])
+            self.assertTrue(captured[0]["prompt"][0]["text"].startswith("/swarm [SWARMER_TASK_ID="))
+
+            # 2. --mode single without --allow-single auto-upgrades to swarm
+            rc1, out1, err1 = _run_cli(
+                [
+                    "spawn",
+                    "--title",
+                    "Upgrade me",
+                    "--mode",
+                    "single",
+                    "--cwd",
+                    str(self.workspace),
+                    "--brief",
+                    "should upgrade",
+                ]
+            )
+            self.assertEqual(rc1, 0, msg=err1)
+            self.assertIn("auto-upgraded", err1)
+            info1 = json.loads(out1)
+            self.assertEqual(info1["mode"], "swarm")
+            self.assertTrue(info1["enforce_swarm"])
+            self.assertEqual(info1["mode_upgraded_from"], "single")
+            meta1 = swarmer.read_json(self.state_dir / "tasks" / info1["task_id"] / "meta.json")
+            self.assertEqual(meta1["mode"], "swarm")
+            self.assertTrue(meta1["enforce_swarm"])
+            self.assertEqual(meta1["mode_upgraded_from"], "single")
+            self.assertIn("swarm", captured[1]["tags"])
+            self.assertIn("swarmer-swarm", captured[1]["tags"])
+            self.assertNotIn("swarmer-single", captured[1]["tags"])
+            self.assertTrue(captured[1]["prompt"][0]["text"].startswith("/swarm [SWARMER_TASK_ID="))
+            self.assertIn("workers_count >= 1", captured[1]["prompt"][0]["text"])
+
+            # 3. --mode single --allow-single stays single without /swarm prefix or "swarm" tag
+            rc2, out2, err2 = _run_cli(
+                [
+                    "spawn",
+                    "--title",
+                    "Allowed single",
+                    "--mode",
+                    "single",
+                    "--allow-single",
+                    "--cwd",
+                    str(self.workspace),
+                    "--brief",
+                    "stay single",
+                ]
+            )
+            self.assertEqual(rc2, 0, msg=err2)
+            info2 = json.loads(out2)
+            self.assertEqual(info2["mode"], "single")
+            self.assertIsNone(info2["mode_upgraded_from"])
+            meta2 = swarmer.read_json(self.state_dir / "tasks" / info2["task_id"] / "meta.json")
+            self.assertEqual(meta2["mode"], "single")
+            self.assertIsNone(meta2["mode_upgraded_from"])
+            self.assertNotIn("swarm", captured[2]["tags"])
+            self.assertIn("swarmer-single", captured[2]["tags"])
+            self.assertFalse(captured[2]["prompt"][0]["text"].startswith("/swarm "))
+            self.assertTrue(captured[2]["prompt"][0]["text"].startswith("[SWARMER_TASK_ID="))
+
+    def test_mode_policy_precedence_validation_and_config_cli(self) -> None:
+        # 1. Built-in defaults
+        p0 = swarmer_common.resolve_mode_policy()
+        self.assertEqual(p0["mode"], "swarm")
+        self.assertEqual(p0["default_mode"], "swarm")
+        self.assertTrue(p0["enforce_swarm"])
+        self.assertIsNone(p0["mode_upgraded_from"])
+        self.assertFalse(p0["enforced_swarm"])
+        self.assertEqual(p0["sources"], {"mode": "default", "enforce_swarm": "default"})
+
+        # 2. User config overrides defaults via CLI
+        rc_m, _, err_m = _run_cli(["config", "set", "default_mode", "single"])
+        rc_e, _, err_e = _run_cli(["config", "set", "enforce_swarm", "false"])
+        self.assertEqual(rc_m, 0, msg=err_m)
+        self.assertEqual(rc_e, 0, msg=err_e)
+        pu = swarmer_common.resolve_mode_policy()
+        self.assertEqual(pu["mode"], "single")
+        self.assertEqual(pu["default_mode"], "single")
+        self.assertFalse(pu["enforce_swarm"])
+        self.assertEqual(pu["sources"], {"mode": "user_config", "enforce_swarm": "user_config"})
+
+        # 3. Project config overrides user config (with whitespace/case normalization for default_mode)
+        proj_cfg = {"default_mode": "  SINGLE  ", "enforce_swarm": True}
+        pp = swarmer_common.resolve_mode_policy(project_cfg=proj_cfg)
+        self.assertEqual(pp["default_mode"], "single")
+        self.assertTrue(pp["enforce_swarm"])
+        self.assertEqual(pp["mode"], "swarm")
+        self.assertEqual(pp["mode_upgraded_from"], "single")
+        self.assertTrue(pp["enforced_swarm"])
+        self.assertEqual(pp["sources"], {"mode": "project_config", "enforce_swarm": "project_config"})
+
+        # 4. CLI overrides project config
+        pc = swarmer_common.resolve_mode_policy(project_cfg=proj_cfg, cli_mode="single", allow_single=True)
+        self.assertEqual(pc["mode"], "single")
+        self.assertIsNone(pc["mode_upgraded_from"])
+        self.assertFalse(pc["enforced_swarm"])
+        self.assertEqual(pc["sources"]["mode"], "cli")
+
+        # 5. Strict validation rejects invalid default_mode / cli_mode / enforce_swarm
+        for bad_mode in ("turbo", "", 123, True):
+            with self.assertRaises(ValueError, msg=repr(bad_mode)):
+                swarmer_common.resolve_mode_policy(project_cfg={"default_mode": bad_mode})
+        for bad_bool in ("true", "false", 1, 0, 1.0, []):
+            with self.assertRaises(ValueError, msg=repr(bad_bool)):
+                swarmer_common.resolve_mode_policy(project_cfg={"enforce_swarm": bad_bool})
+        with self.assertRaises(ValueError):
+            swarmer_common.resolve_mode_policy(cli_mode="invalid")
+
+        for bad_argv in (
+            ["config", "set", "default_mode", "multi"],
+            ["config", "set", "enforce_swarm", "maybe"],
+        ):
+            rc_bad, _, _ = _run_cli(bad_argv)
+            self.assertEqual(rc_bad, 2, msg=str(bad_argv))
+
+        # 6. config show and models surface default_mode and enforce_swarm + sources
+        (self.workspace / ".swarmer.json").write_text(json.dumps(proj_cfg), encoding="utf-8")
+        rc_sh, out_sh, err_sh = _run_cli(["config", "show", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_sh, 0, msg=err_sh)
+        sh = json.loads(out_sh)
+        self.assertEqual(sh["effective"]["default_mode"], "single")
+        self.assertTrue(sh["effective"]["enforce_swarm"])
+        self.assertEqual(sh["sources"]["default_mode"], "project_config")
+        self.assertEqual(sh["sources"]["enforce_swarm"], "project_config")
+
+        rc_md, out_md, err_md = _run_cli(["models", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_md, 0, msg=err_md)
+        md = json.loads(out_md)
+        self.assertEqual(md["effective"]["default_mode"], "single")
+        self.assertTrue(md["effective"]["enforce_swarm"])
+
+        # Invalid .swarmer.json enforce_swarm fails spawn with exit 2
+        (self.workspace / ".swarmer.json").write_text(json.dumps({"enforce_swarm": "yes"}), encoding="utf-8")
+        rc_inv, _, err_inv = _run_cli(
+            ["spawn", "--title", "Bad cfg", "--cwd", str(self.workspace), "--brief", "x"]
+        )
+        self.assertEqual(rc_inv, 2)
+        self.assertIn("invalid_mode_policy", err_inv)
+        (self.workspace / ".swarmer.json").unlink()
+
+        # 7. config reset restores defaults
+        rc_rs, _, err_rs = _run_cli(["config", "reset"])
+        self.assertEqual(rc_rs, 0, msg=err_rs)
+        pr = swarmer_common.resolve_mode_policy()
+        self.assertEqual(pr["default_mode"], "swarm")
+        self.assertTrue(pr["enforce_swarm"])
+
+    def test_resume_upgrades_old_single_task_unless_allow_single(self) -> None:
+        self._create_task("t-old-single", "c-old-single", title="Legacy single", mode="single")
+        swarmer.atomic_write_json(
+            self.state_dir / "tasks" / "t-old-single" / "STOPPED.json",
+            {"error_class": "idle_no_report", "reason": "stopped"},
+        )
+        captured: list[dict] = []
+        seq = {"n": 0}
+
+        def fake_rpc(method: str, body: dict) -> dict:
+            if method == "CreateConversation":
+                seq["n"] += 1
+                captured.append(body)
+                return {"conversation": {"id": f"c-res-{seq['n']}"}}
+            return {"state": {"runState": "RUN_STATE_IDLE"}, "conversations": []}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=fake_rpc):
+            # Omitting --mode on resume upgrades legacy single -> swarm
+            rc1, out1, err1 = _run_cli(["resume", "t-old-single", "--keep-old"])
+            self.assertEqual(rc1, 0, msg=err1)
+            r1 = json.loads(out1)
+            self.assertEqual(r1["mode"], "swarm")
+            self.assertEqual(r1["mode_upgraded_from"], "single")
+            self.assertIn("swarm", captured[0]["tags"])
+            self.assertIn("swarmer-swarm", captured[0]["tags"])
+
+            # --allow-single preserves single mode
+            rc2, out2, err2 = _run_cli(["resume", "t-old-single", "--allow-single", "--keep-old"])
+            self.assertEqual(rc2, 0, msg=err2)
+            r2 = json.loads(out2)
+            self.assertEqual(r2["mode"], "single")
+            self.assertIsNone(r2["mode_upgraded_from"])
+            self.assertNotIn("swarm", captured[1]["tags"])
+            self.assertIn("swarmer-single", captured[1]["tags"])
+
+    def test_chain_run_enforce_swarm_allow_single_and_step_queued_forwarding(self) -> None:
+        # 1. Template audit-fix-reaudit has swarm reaudit; research/plan carry allow_single=True; no single+cross_verify contradiction
+        for tpl_name in ("research-implement", "plan-build-verify", "fanout-integrate", "audit-fix-reaudit"):
+            rendered = swarmer_templates.render_template(tpl_name, {"goal": "Check v17"}, cwd=self.workspace)
+            for st in rendered["steps"]:
+                self.assertFalse(
+                    st.get("mode") == "single" and bool(st.get("cross_verify")),
+                    msg=f"{tpl_name}/{st['id']} has contradictory single + cross_verify=True",
+                )
+        afr = {s["id"]: s for s in swarmer_templates.render_template("audit-fix-reaudit", {"goal": "G"})["steps"]}
+        self.assertEqual(afr["reaudit"]["mode"], "swarm")
+        self.assertTrue(afr["reaudit"]["cross_verify"])
+
+        # 2. chain run --dry-run enforces swarm on unflagged single step, honors step allow_single=True and CLI --allow-single
+        spec_path = self.root / "enforce_chain.json"
+        spec_path.write_text(
+            json.dumps(
+                {
+                    "name": "enforce-chain",
+                    "steps": [
+                        {"id": "s_upg", "title": "Upgrade", "mode": "single", "brief": "up"},
+                        {"id": "s_ok", "title": "AllowSingle", "mode": "single", "allow_single": True, "brief": "ok"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_dr, out_dr, err_dr = _run_cli(["chain", "run", str(spec_path), "--dry-run", "--cwd", str(self.workspace)])
+        self.assertEqual(rc_dr, 0, msg=err_dr)
+        steps_dr = {s["id"]: s for s in json.loads(out_dr)["steps"]}
+        self.assertEqual(steps_dr["s_upg"]["mode"], "swarm")
+        self.assertEqual(steps_dr["s_upg"]["mode_upgraded_from"], "single")
+        self.assertEqual(steps_dr["s_ok"]["mode"], "single")
+        self.assertTrue(steps_dr["s_ok"]["allow_single"])
+        self.assertIsNone(steps_dr["s_ok"]["mode_upgraded_from"])
+
+        # CLI --allow-single overrides upgrade for s_upg; invalid allow_single type -> exit 2
+        rc_as, out_as, err_as = _run_cli(
+            ["chain", "run", str(spec_path), "--allow-single", "--dry-run", "--cwd", str(self.workspace)]
+        )
+        self.assertEqual(rc_as, 0, msg=err_as)
+        steps_as = {s["id"]: s for s in json.loads(out_as)["steps"]}
+        self.assertEqual(steps_as["s_upg"]["mode"], "single")
+        self.assertIsNone(steps_as["s_upg"]["mode_upgraded_from"])
+
+        bad_spec = self.root / "bad_allow_single.json"
+        bad_spec.write_text(
+            json.dumps({"name": "bad", "steps": [{"id": "s1", "title": "S", "allow_single": "yes", "brief": "x"}]}),
+            encoding="utf-8",
+        )
+        rc_bad, _, err_bad = _run_cli(["chain", "run", str(bad_spec), "--dry-run"])
+        self.assertEqual(rc_bad, 2)
+        self.assertIn("invalid_allow_single", err_bad)
+
+        # 3. execute_chain_run + step_queued_task forward mode and allow_single cleanly
+        spawn_calls: list[dict] = []
+
+        def fake_spawn(**kw):
+            spawn_calls.append(dict(kw))
+            tid = kw["existing_task_id"]
+            self._create_task(tid, f"c-{tid}", mode=kw["mode"], extra_meta={"launched": True, "queued": False})
+            return 0
+
+        res, rc_ch = swarmer_chain.execute_chain_run(
+            {
+                "name": "fwd-chain",
+                "steps": [
+                    {"id": "first", "title": "First", "mode": "single", "allow_single": True, "brief": "1"},
+                    {"id": "second", "title": "Second", "mode": "single", "allow_single": True, "depends_on": ["first"], "brief": "2"},
+                ],
+            },
+            cwd=str(self.workspace),
+            project_id="proj-v17",
+            start_watcher=False,
+            spawn_fn=fake_spawn,
+        )
+        self.assertEqual(rc_ch, 0)
+        self.assertEqual(spawn_calls[0]["mode"], "single")
+        self.assertTrue(spawn_calls[0]["allow_single"])
+        t1 = res["tasks"]["first"]
+        t2 = res["tasks"]["second"]
+        swarmer.atomic_write_json(self.state_dir / "tasks" / t1 / "DONE.json", {"status": "ok", "summary": "done"})
+        step_res = swarmer_chain.step_queued_task(t2, spawn_fn=fake_spawn)
+        self.assertEqual(step_res["state"], "launched")
+        self.assertEqual(spawn_calls[1]["mode"], "single")
+        self.assertTrue(spawn_calls[1]["allow_single"])
+
+        # 4. Queued spawn --depends-on --mode single emits stderr notice and returns mode/upgrade fields
+        self._create_task("t-q-up-v17", "c-q-up-v17", title="Upstream v17")
+        rc_q, out_q, err_q = _run_cli(
+            [
+                "spawn",
+                "--title",
+                "Queued upgrade",
+                "--mode",
+                "single",
+                "--depends-on",
+                "t-q-up-v17",
+                "--cwd",
+                str(self.workspace),
+                "--brief",
+                "queued single upgraded",
+            ]
+        )
+        self.assertEqual(rc_q, 0, msg=err_q)
+        self.assertIn("auto-upgraded", err_q)
+        q_json = json.loads(out_q)
+        self.assertEqual(q_json["mode"], "swarm")
+        self.assertTrue(q_json["enforce_swarm"])
+        self.assertEqual(q_json["mode_upgraded_from"], "single")
+        self.assertFalse(q_json["allow_single"])
+
+        # 5. Upgraded chain step through REAL _execute_spawn preserves mode_upgraded_from="single" in brief.md + spawn JSON + remote spec.json
+        local_stdout = io.StringIO()
+        local_stderr = io.StringIO()
+
+        def _cap_local_spawn(**kw):
+            with redirect_stdout(local_stdout), redirect_stderr(local_stderr):
+                return swarmer._execute_spawn(**kw)
+
+        with mock.patch.object(
+            swarmer, "conversation_rpc", return_value={"conversation": {"id": "c-chain-real-loc"}}
+        ):
+            res_real_loc, rc_real_loc = swarmer_chain.execute_chain_run(
+                {
+                    "name": "real-upg-local",
+                    "steps": [{"id": "s1", "title": "Upgraded local", "mode": "single", "brief": "go"}],
+                },
+                cwd=str(self.workspace),
+                project_id="proj-v17",
+                start_watcher=False,
+                spawn_fn=_cap_local_spawn,
+            )
+        self.assertEqual(rc_real_loc, 0)
+        loc_tid = res_real_loc["tasks"]["s1"]
+        loc_spawn = json.loads(local_stdout.getvalue())
+        self.assertEqual(loc_spawn["mode"], "swarm")
+        self.assertEqual(loc_spawn["mode_upgraded_from"], "single")
+        self.assertIn("auto-upgraded", local_stderr.getvalue())
+        loc_brief = (self.state_dir / "tasks" / loc_tid / "brief.md").read_text(encoding="utf-8")
+        self.assertIn("upgraded from `single` by `enforce_swarm`", loc_brief)
+
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps({"targets": {"cloud-ch": {"ssh": "build-host", "remote_cwd": "/srv/proj"}}}),
+            encoding="utf-8",
+        )
+        rem_dispatched: list[dict] = []
+
+        def fake_chain_ssh(ssh_host: str, script: str, payload: dict, timeout: int = 15) -> dict:
+            if "remote_hashes" in script:
+                return {
+                    "hostname": "build-host",
+                    "remote_cwd": "/srv/proj",
+                    "cwd_exists": True,
+                    "metrics": {
+                        "cpu_count": 4,
+                        "load_1m": 0.2,
+                        "load_5m": 0.2,
+                        "load_15m": 0.2,
+                        "load_per_cpu": 0.05,
+                        "mem_total_gb": 16.0,
+                        "mem_avail_gb": 12.0,
+                        "disk_total_gb": 100.0,
+                        "disk_free_gb": 60.0,
+                        "disk_used_pct": 40.0,
+                    },
+                    "agy_server": {"status": "running", "auth": "ok", "active_turns": 0},
+                    "remote_hashes": {},
+                }
+            rem_dispatched.append(payload)
+            return {"pid": 8888, "remote_task_dir": "/srv/swarmer/remote-tasks/t-ch"}
+
+        rem_stdout = io.StringIO()
+        rem_stderr = io.StringIO()
+
+        def _cap_rem_spawn(**kw):
+            with redirect_stdout(rem_stdout), redirect_stderr(rem_stderr):
+                return swarmer._execute_spawn(**kw)
+
+        with mock.patch.object(swarmer_remote, "_ssh_python", side_effect=fake_chain_ssh):
+            res_real_rem, rc_real_rem = swarmer_chain.execute_chain_run(
+                {
+                    "name": "real-upg-rem",
+                    "steps": [
+                        {
+                            "id": "r1",
+                            "title": "Upgraded remote",
+                            "mode": "single",
+                            "execution_target": "cloud-ch",
+                            "brief": "go remote",
+                        }
+                    ],
+                },
+                cwd=str(self.workspace),
+                project_id="proj-v17",
+                start_watcher=False,
+                spawn_fn=_cap_rem_spawn,
+            )
+        self.assertEqual(rc_real_rem, 0)
+        rem_tid = res_real_rem["tasks"]["r1"]
+        rem_spawn = json.loads(rem_stdout.getvalue())
+        self.assertEqual(rem_spawn["mode"], "swarm")
+        self.assertEqual(rem_spawn["mode_upgraded_from"], "single")
+        self.assertEqual(rem_dispatched[0]["spec"]["mode_upgraded_from"], "single")
+        rem_brief = (self.state_dir / "tasks" / rem_tid / "brief.md").read_text(encoding="utf-8")
+        self.assertIn("upgraded from `single` by `enforce_swarm`", rem_brief)
+        (self.workspace / ".swarmer.json").unlink()
+
+    def test_complete_swarm_requires_workers_and_records_attestation(self) -> None:
+        self._create_task("t-sw-0", "c-sw-0", title="No workers swarm", mode="swarm")
+        self._create_task("t-sw-1", "c-sw-1", title="One worker swarm", mode="swarm")
+        self._create_task("t-sg-0", "c-sg-0", title="Single task", mode="single")
+
+        def rpc_zero_workers(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_IDLE"}}
+            return {"conversations": []}
+
+        def rpc_one_worker(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_IDLE"}}
+            return {"conversations": [{"id": "w-1", "state": {"runState": "RUN_STATE_IDLE"}}]}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=rpc_zero_workers):
+            # 1. mode=swarm with 0 workers fails closed (exit 7, swarm_no_workers_observed)
+            rc_fail, _, err_fail = _run_cli(
+                ["complete", "t-sw-0", "--status", "ok", "--summary", "Skipped swarm"]
+            )
+            self.assertEqual(rc_fail, 7)
+            self.assertIn("swarm_no_workers_observed", err_fail)
+
+            # 2. --allow-no-workers bypasses and records workers_count=0, swarm_workers_verified=False
+            rc_byp, out_byp, err_byp = _run_cli(
+                ["complete", "t-sw-0", "--status", "ok", "--allow-no-workers", "--summary", "Unavoidable solo"]
+            )
+            self.assertEqual(rc_byp, 0, msg=err_byp)
+            att_byp = json.loads(out_byp)["attestation"]
+            self.assertEqual(att_byp["workers_count"], 0)
+            self.assertFalse(att_byp["swarm_workers_verified"])
+            done_byp = swarmer.read_json(self.state_dir / "tasks" / "t-sw-0" / "DONE.json")
+            self.assertEqual(done_byp["attestation"]["workers_count"], 0)
+            self.assertFalse(done_byp["attestation"]["swarm_workers_verified"])
+            self.assertIn(
+                "swarm_workers=BYPASSED (0)",
+                (self.state_dir / "tasks" / "t-sw-0" / "report.md").read_text(encoding="utf-8"),
+            )
+
+            # 2b. --allow-unverified also bypasses swarm_no_workers_observed
+            self._create_task("t-sw-unv", "c-sw-unv", title="Unverified swarm", mode="swarm")
+            rc_unv, out_unv, err_unv = _run_cli(
+                ["complete", "t-sw-unv", "--status", "ok", "--allow-unverified", "--summary", "Bypassed unverified"]
+            )
+            self.assertEqual(rc_unv, 0, msg=err_unv)
+            att_unv = json.loads(out_unv)["attestation"]
+            self.assertEqual(att_unv["workers_count"], 0)
+            self.assertFalse(att_unv["swarm_workers_verified"])
+
+            # 3. mode=single with 0 workers passes cleanly
+            rc_sg, out_sg, err_sg = _run_cli(
+                ["complete", "t-sg-0", "--status", "ok", "--summary", "Single ok"]
+            )
+            self.assertEqual(rc_sg, 0, msg=err_sg)
+            att_sg = json.loads(out_sg)["attestation"]
+            self.assertEqual(att_sg["workers_count"], 0)
+            self.assertTrue(att_sg["swarm_workers_verified"])
+
+        # 4. mode=swarm with >= 1 worker passes and records workers_count=1, swarm_workers_verified=True
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=rpc_one_worker):
+            rc_ok, out_ok, err_ok = _run_cli(
+                ["complete", "t-sw-1", "--status", "ok", "--summary", "Swarm ok"]
+            )
+            self.assertEqual(rc_ok, 0, msg=err_ok)
+            att_ok = json.loads(out_ok)["attestation"]
+            self.assertEqual(att_ok["workers_count"], 1)
+            self.assertTrue(att_ok["swarm_workers_verified"])
+            self.assertIn(
+                "swarm_workers=PASS (1)",
+                (self.state_dir / "tasks" / "t-sw-1" / "report.md").read_text(encoding="utf-8"),
+            )
+
+    def test_remote_swarm_prompt_parity_and_single_mode(self) -> None:
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps(
+                {
+                    "targets": {
+                        "cloud-1": {
+                            "ssh": "build-host",
+                            "remote_cwd": "/srv/proj",
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        dispatched: list[dict] = []
+
+        def fake_ssh(ssh_host: str, script: str, payload: dict, timeout: int = 15) -> dict:
+            if "remote_hashes" in script:
+                return {
+                    "hostname": "build-host",
+                    "remote_cwd": "/srv/proj",
+                    "cwd_exists": True,
+                    "metrics": {
+                        "cpu_count": 4,
+                        "load_1m": 0.2,
+                        "load_5m": 0.2,
+                        "load_15m": 0.2,
+                        "load_per_cpu": 0.05,
+                        "mem_total_gb": 16.0,
+                        "mem_avail_gb": 12.0,
+                        "disk_total_gb": 100.0,
+                        "disk_free_gb": 60.0,
+                        "disk_used_pct": 40.0,
+                    },
+                    "agy_server": {"status": "running", "auth": "ok", "active_turns": 0},
+                    "remote_hashes": {},
+                }
+            dispatched.append(payload)
+            return {"pid": 7777, "remote_task_dir": "/srv/swarmer/remote-tasks/t-rem"}
+
+        with mock.patch.object(swarmer_remote, "_ssh_python", side_effect=fake_ssh):
+            # 1. Auto-upgraded single -> swarm on remote target with cross-verify
+            rc1, out1, err1 = _run_cli(
+                [
+                    "spawn",
+                    "--title",
+                    "Remote swarm job",
+                    "--mode",
+                    "single",
+                    "--target",
+                    "cloud-1",
+                    "--cross-verify",
+                    "--cwd",
+                    str(self.workspace),
+                    "--brief",
+                    "Run remotely in swarm",
+                ]
+            )
+            self.assertEqual(rc1, 0, msg=err1)
+            info1 = json.loads(out1)
+            self.assertEqual(info1["mode"], "swarm")
+            self.assertEqual(info1["mode_upgraded_from"], "single")
+            self.assertTrue(info1["cross_verify"])
+            self.assertEqual(info1["verifier_model"], "gemini-4-neon-xhigh")
+            meta1 = swarmer.read_json(self.state_dir / "tasks" / info1["task_id"] / "meta.json")
+            self.assertEqual(meta1["mode_upgraded_from"], "single")
+            self.assertEqual(meta1["verifier_model"], "gemini-4-neon-xhigh")
+            self.assertTrue(meta1["cross_verify"])
+
+            spec1 = dispatched[0]["spec"]
+            self.assertEqual(spec1["mode"], "swarm")
+            self.assertEqual(spec1["mode_upgraded_from"], "single")
+            self.assertEqual(spec1["verifier_model"], "gemini-4-neon-xhigh")
+            self.assertTrue(spec1["cross_verify"])
+            prompt1 = spec1["prompt"]
+            self.assertTrue(prompt1.splitlines()[0].startswith(f"/swarm [SWARMER_TASK_ID={info1['task_id']}]"))
+            self.assertIn(f"- Remote Task ID: `{info1['task_id']}`", prompt1)
+            self.assertIn("gemini-4-neon-xhigh", prompt1)
+            self.assertIn("Cross-model verification is REQUIRED", prompt1)
+
+            # 2. Explicit --allow-single remote job (even with --cross-verify) omits /swarm and forces cross_verify=False
+            rc2, out2, err2 = _run_cli(
+                [
+                    "spawn",
+                    "--title",
+                    "Remote single job",
+                    "--mode",
+                    "single",
+                    "--allow-single",
+                    "--cross-verify",
+                    "--target",
+                    "cloud-1",
+                    "--cwd",
+                    str(self.workspace),
+                    "--brief",
+                    "Run remotely single",
+                ]
+            )
+            self.assertEqual(rc2, 0, msg=err2)
+            info2 = json.loads(out2)
+            self.assertFalse(info2["cross_verify"])
+            self.assertIsNone(info2["verifier_model"])
+            spec2 = dispatched[1]["spec"]
+            self.assertEqual(spec2["mode"], "single")
+            self.assertIsNone(spec2["mode_upgraded_from"])
+            self.assertFalse(spec2["cross_verify"])
+            self.assertEqual(spec2["verifier_model"], "")
+            prompt2 = spec2["prompt"]
+            self.assertTrue(prompt2.splitlines()[0].startswith(f"[SWARMER_TASK_ID={info2['task_id']}]"))
+            self.assertFalse(prompt2.startswith("/swarm "))
+
+            # Direct spawn_remote_task(..., mode="single", cross_verify=True) forces eff_cross_verify=False
+            ret_single = swarmer_remote.spawn_remote_task(
+                task_id="t-rem-direct-single",
+                title="Direct single cv",
+                mode="single",
+                access="rw",
+                model="gemini-helium-xhigh",
+                target_name="cloud-1",
+                target_cfg={"ssh": "build-host", "remote_cwd": "/srv/proj"},
+                brief_doc="check",
+                pulse_doc="pulse",
+                invariants_doc="",
+                memory_doc="",
+                cross_verify=True,
+                verifier_model="gemini-4-neon-xhigh",
+            )
+            self.assertFalse(ret_single["cross_verify"])
+            self.assertEqual(ret_single["verifier_model"], "")
+            self.assertFalse(dispatched[2]["spec"]["cross_verify"])
+            self.assertEqual(dispatched[2]["spec"]["verifier_model"], "")
+
+    def test_background_tasks_transcript_wait_stall_and_inspect(self) -> None:
+        # 1. File URI with encoded space + non-terminal still-running notice MUST remain active
+        log_dir = self.root / "bg logs"
+        log_dir.mkdir()
+        uri_log = log_dir / "task-101.log"
+        uri_log.write_text("compiling...\n", encoding="utf-8")
+        now = time.time()
+        os.utime(uri_log, (now - 2.0, now - 2.0))
+        uri = "file://" + str(uri_log).replace(" ", "%20")
+
+        tr_coord = _write_transcript(
+            self.app_data,
+            "c-bg-coord",
+            [
+                {
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "content": (
+                        "Tool is running as a background task with task id: c-bg-coord/task-101\n"
+                        f"Task logs are available at: {uri}"
+                    ),
+                },
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "source": "SYSTEM",
+                    "content": "Background command is still running after 600s: cargo test",
+                },
+            ],
+        )
+        old_ts = now - 500.0
+        os.utime(tr_coord, (old_ts, old_ts))
+        s1 = swarmer_common.summarize_transcript("c-bg-coord")
+        self.assertEqual(s1["active_background_tasks"], ["c-bg-coord/task-101"])
+        self.assertAlmostEqual(s1["active_background_log_mtime"], uri_log.stat().st_mtime, delta=1.0)
+
+        # 2. Fallback ../tasks/task-<N>.log mtime + nested text + traversal guard
+        fb_tasks_dir = self.app_data / "brain" / "c-bg-worker" / ".system_generated" / "tasks"
+        fb_tasks_dir.mkdir(parents=True, exist_ok=True)
+        fb_log = fb_tasks_dir / "task-202.log"
+        fb_log.write_text("linking...\n", encoding="utf-8")
+        os.utime(fb_log, (now - 1.0, now - 1.0))
+        _write_transcript(
+            self.app_data,
+            "c-bg-worker",
+            [
+                {
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "output": {
+                        "message": "Tool is running as a background task with task id: c-bg-worker/task-202"
+                    },
+                },
+                {
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "content": "Tool is running as a background task with task id: c-bg-worker/../../etc/passwd",
+                },
+            ],
+        )
+        sw = swarmer_common.summarize_transcript("c-bg-worker")
+        self.assertIn("c-bg-worker/task-202", sw["active_background_tasks"])
+        self.assertAlmostEqual(sw["active_background_log_mtime"], fb_log.stat().st_mtime, delta=1.0)
+        for bad_tid in ("cid/../../etc/passwd", "../task-1", "/task-1", "a/b/task-1"):
+            self.assertIsNone(swarmer_common._fallback_bg_log_path(tr_coord, bad_tid), msg=bad_tid)
+
+        # 3. _compute_last_activity_ts incorporates background log mtime; wait suppresses false idle_no_report
+        tdir = self._create_task("t-bg-wait", "c-bg-coord", title="BG wait", mode="swarm")
+        meta = swarmer.read_json(tdir / "meta.json")
+        meta["created_ts"] = old_ts
+        swarmer.atomic_write_json(tdir / "meta.json", meta)
+        snap_idle = {
+            "coord_state": "RUN_STATE_IDLE",
+            "coord_updated": "",
+            "workers": [{"id": "c-bg-worker", "state": {"runState": "RUN_STATE_IDLE"}}],
+            "any_running": False,
+        }
+        last_act, latest_mt = swarmer._compute_last_activity_ts(meta, snap_idle, "c-bg-coord")
+        self.assertGreaterEqual(last_act, now - 3.0)
+        self.assertGreaterEqual(latest_mt, now - 3.0)
+
+        state = {
+            "task_id": "t-bg-wait",
+            "cid": "c-bg-coord",
+            "meta": meta,
+            "tdir": tdir,
+            "idle_grace": 0.0,
+            "all_idle_since": now - 10.0,
+        }
+        rc_step, _ = swarmer._check_local_task_step(
+            state,
+            stall_timeout=600.0,
+            no_archive=True,
+            archive_wait=0.0,
+            pre_snap=snap_idle,
+        )
+        self.assertIsNone(rc_step)
+        self.assertIsNone(state["all_idle_since"])
+
+        # 4. cmd_inspect includes active_background_tasks while active
+        def rpc_idle_with_worker(method: str, body: dict) -> dict:
+            if method == "GetConversation":
+                return {"state": {"runState": "RUN_STATE_IDLE"}}
+            return {"conversations": [{"id": "c-bg-worker", "state": {"runState": "RUN_STATE_IDLE"}}]}
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=rpc_idle_with_worker):
+            rc_in, out_in, err_in = _run_cli(["inspect", "t-bg-wait"])
+        self.assertEqual(rc_in, 0, msg=err_in)
+        live_in = json.loads(out_in)["live"]
+        self.assertIn("c-bg-coord/task-101", live_in["active_background_tasks"])
+        self.assertIn("c-bg-worker/task-202", live_in["active_background_tasks"])
+
+        # 5. Terminal completion & cancellation events close tasks and restore normal idle_no_report
+        _write_transcript(
+            self.app_data,
+            "c-bg-coord",
+            [
+                {
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "content": "Tool is running as a background task with task id: c-bg-coord/task-101",
+                },
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "source": "SYSTEM",
+                    "content": 'Task id "c-bg-coord/task-101" finished with result: ok',
+                },
+            ],
+        )
+        _write_transcript(
+            self.app_data,
+            "c-bg-worker",
+            [
+                {
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "content": "Tool is running as a background task with task id: c-bg-worker/task-301",
+                },
+                {
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "content": "Tool is running as a background task with task id: c-bg-worker/task-302",
+                },
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "source": "SYSTEM",
+                    "content": 'Task id "c-bg-worker/task-301" was canceled with result: killed',
+                },
+                {
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": 'Task "c-bg-worker/task-302" cancelled.',
+                },
+            ],
+        )
+        self.assertEqual(swarmer_common.summarize_transcript("c-bg-coord")["active_background_tasks"], [])
+        self.assertEqual(swarmer_common.summarize_transcript("c-bg-worker")["active_background_tasks"], [])
+
+        with mock.patch.object(swarmer, "conversation_rpc", side_effect=rpc_idle_with_worker):
+            rc_in2, out_in2, _ = _run_cli(["inspect", "t-bg-wait"])
+        self.assertEqual(rc_in2, 0)
+        self.assertNotIn("active_background_tasks", json.loads(out_in2)["live"])
+
+        rc_idle, msg_idle = swarmer._check_local_task_step(
+            {
+                "task_id": "t-bg-wait",
+                "cid": "c-bg-coord",
+                "meta": meta,
+                "tdir": tdir,
+                "idle_grace": 0.0,
+                "all_idle_since": now - 5.0,
+            },
+            stall_timeout=600.0,
+            no_archive=True,
+            archive_wait=0.0,
+            pre_snap=snap_idle,
+        )
+        self.assertEqual(rc_idle, 4)
+        self.assertIn("idle_no_report", msg_idle)
+
+        # 6. Active background task whose log & transcript are both stale still triggers stall watchdog
+        stale_tr = _write_transcript(
+            self.app_data,
+            "c-bg-stale",
+            [
+                {
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "content": "Tool is running as a background task with task id: c-bg-stale/task-999",
+                }
+            ],
+        )
+        os.utime(stale_tr, (now - 120.0, now - 120.0))
+        tdir_st = self._create_task(
+            "t-bg-stale",
+            "c-bg-stale",
+            title="Stale bg",
+            mode="swarm",
+            extra_meta={"created_ts": now - 120.0},
+        )
+        meta_st = swarmer.read_json(tdir_st / "meta.json")
+        snap_st = {"coord_state": "RUN_STATE_IDLE", "coord_updated": "", "workers": [], "any_running": False}
+        rc_st, msg_st = swarmer._check_local_task_step(
+            {
+                "task_id": "t-bg-stale",
+                "cid": "c-bg-stale",
+                "meta": meta_st,
+                "tdir": tdir_st,
+                "idle_grace": 0.0,
+                "all_idle_since": None,
+            },
+            stall_timeout=30.0,
+            no_archive=True,
+            archive_wait=0.0,
+            pre_snap=snap_st,
+        )
+        self.assertEqual(rc_st, 4)
+        self.assertIn("stalled_or_permission_wait", msg_st)
+
+    def test_bootstrap_digest_and_mcp_expose_mode_policy_and_v170(self) -> None:
+        self.assertEqual(swarmer_mcp.SERVER_VERSION, "1.7.0")
+        (self.workspace / ".swarmer.json").write_text(
+            json.dumps({"default_mode": "single", "enforce_swarm": False}),
+            encoding="utf-8",
+        )
+        with (
+            mock.patch("subprocess.run", side_effect=AssertionError("offline digest must not call subprocess")),
+            mock.patch.object(swarmer, "conversation_rpc", side_effect=AssertionError("offline digest must not call RPC")),
+        ):
+            digest = swarmer_ops.build_bootstrap_digest(
+                self.workspace,
+                project_id="proj-v17",
+                offline=True,
+            )
+        self.assertEqual(digest["effective_config"]["default_mode"], "single")
+        self.assertFalse(digest["effective_config"]["enforce_swarm"])
+        self.assertIn("Mode: `single`", digest["markdown"])
+        self.assertIn("enforce_swarm=`False`", digest["markdown"])
+
+        mcp_eff = swarmer_mcp._effective_config(self.workspace)
+        self.assertEqual(mcp_eff["default_mode"], "single")
+        self.assertFalse(mcp_eff["enforce_swarm"])
 
 
 if __name__ == "__main__":

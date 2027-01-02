@@ -10,6 +10,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -19,6 +20,7 @@ from typing import Any
 SCHEMA_VERSION = 1
 
 VALID_AUTO_ARCHIVE_MODES = ("ok", "all", "off")
+VALID_MODES = ("swarm", "single")
 VALID_BUDGET_ACTIONS = ("warn", "pause", "cancel")
 DEFAULT_MODEL = "gemini-helium-xhigh"
 DEFAULT_VERIFIER_MODEL = "gemini-helium-xhigh"
@@ -29,6 +31,8 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
     "auto_archive_on_resume": True,
     "auto_archive_keep_last": 10,
     "auto_bootstrap_after_compact": True,
+    "default_mode": "swarm",
+    "enforce_swarm": True,
     "default_model": DEFAULT_MODEL,
     "default_fallback_model": CROSS_VERIFIER_MODEL,
     "default_verifier_model": "",
@@ -99,6 +103,25 @@ _RE_RETRY_AFTER = re.compile(
     r"(?:retry[- ]?after|wait|cooldown|try\s+again\s+in)[^\d]{0,20}(\d+)\s*(s|sec|seconds|m|min|minutes|h|hr|hours)?",
     re.IGNORECASE,
 )
+_RE_BG_TASK_START = re.compile(
+    r"Tool is running as a background task with task id:\s*([^\s\"'<>`]+)"
+)
+_RE_BG_TASK_LOG = re.compile(
+    r"Task logs are available at:\s*(file://[^\r\n\"'<>`]+)"
+)
+_RE_BG_TASK_STILL_RUNNING = re.compile(
+    r"Background command is still running after\s+\d+(?:\.\d+)?s?:",
+    re.IGNORECASE,
+)
+_RE_BG_TASK_FINISHED = re.compile(
+    r'Task id\s+"([^"]+)"\s+(?:finished|was\s+(?:canceled|cancelled))\s+with\s+result:',
+    re.IGNORECASE,
+)
+_RE_BG_TASK_CANCELLED_DONE = re.compile(
+    r'Task\s+"([^"]+)"\s+(?:canceled|cancelled)\.',
+    re.IGNORECASE,
+)
+_SAFE_BG_SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def now_iso() -> str:
@@ -533,6 +556,84 @@ def resolve_auto_bootstrap_policy(
     return {
         "auto_bootstrap_after_compact": enabled,
         "source": src,
+    }
+
+
+def _normalize_mode(val: Any, label: str = "default_mode") -> str:
+    if not isinstance(val, str):
+        raise ValueError(f"Invalid {label}: {val!r}; expected one of {list(VALID_MODES)}.")
+    normalized = val.strip().lower()
+    if normalized not in VALID_MODES:
+        raise ValueError(f"Invalid {label}: {val!r}; expected one of {list(VALID_MODES)}.")
+    return normalized
+
+
+def _normalize_strict_bool(val: Any, label: str = "enforce_swarm") -> bool:
+    if not isinstance(val, bool):
+        raise ValueError(f"Invalid {label}: {val!r}; expected a boolean (true/false).")
+    return val
+
+
+def resolve_mode_policy(
+    project_cfg: dict[str, Any] | None = None,
+    cli_mode: str | None = None,
+    allow_single: bool = False,
+) -> dict[str, Any]:
+    """Resolve effective execution mode and swarm-enforcement policy.
+
+    Precedence:
+      - `mode`: `cli_mode > project_cfg["default_mode"] > user_cfg["default_mode"] > DEFAULT_USER_CONFIG["default_mode"]`
+      - `enforce_swarm`: `project_cfg["enforce_swarm"] > user_cfg["enforce_swarm"] > DEFAULT_USER_CONFIG["enforce_swarm"]`
+    """
+    pcfg = project_cfg if isinstance(project_cfg, dict) else {}
+    ucfg = load_user_config()
+
+    default_mode = _normalize_mode(DEFAULT_USER_CONFIG["default_mode"], "default_mode")
+    mode_src = "default"
+    if "default_mode" in ucfg and ucfg["default_mode"] is not None:
+        default_mode = _normalize_mode(ucfg["default_mode"], "user config default_mode")
+        mode_src = "user_config"
+    if "default_mode" in pcfg and pcfg["default_mode"] is not None:
+        default_mode = _normalize_mode(pcfg["default_mode"], "project config default_mode")
+        mode_src = "project_config"
+
+    raw_mode = default_mode
+    if cli_mode is not None:
+        raw_mode = _normalize_mode(cli_mode, "mode")
+        mode_src = "cli"
+
+    enforce_swarm = _normalize_strict_bool(DEFAULT_USER_CONFIG["enforce_swarm"], "enforce_swarm")
+    enforce_src = "default"
+    if "enforce_swarm" in ucfg and ucfg["enforce_swarm"] is not None:
+        enforce_swarm = _normalize_strict_bool(ucfg["enforce_swarm"], "user config enforce_swarm")
+        enforce_src = "user_config"
+    if "enforce_swarm" in pcfg and pcfg["enforce_swarm"] is not None:
+        enforce_swarm = _normalize_strict_bool(
+            pcfg["enforce_swarm"], "project config enforce_swarm"
+        )
+        enforce_src = "project_config"
+
+    allow_single_bool = bool(allow_single)
+    if enforce_swarm and raw_mode == "single" and not allow_single_bool:
+        mode = "swarm"
+        mode_upgraded_from: str | None = "single"
+        enforced_swarm = True
+    else:
+        mode = raw_mode
+        mode_upgraded_from = None
+        enforced_swarm = False
+
+    return {
+        "mode": mode,
+        "enforce_swarm": enforce_swarm,
+        "default_mode": default_mode,
+        "allow_single": allow_single_bool,
+        "mode_upgraded_from": mode_upgraded_from,
+        "enforced_swarm": enforced_swarm,
+        "sources": {
+            "mode": mode_src,
+            "enforce_swarm": enforce_src,
+        },
     }
 
 
@@ -996,6 +1097,62 @@ def register_coordinator_session(
     return payload
 
 
+def _collect_nested_text(obj: Any, out: list[str], depth: int = 0) -> None:
+    if depth > 6 or obj is None:
+        return
+    if isinstance(obj, str):
+        if obj:
+            out.append(obj)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_nested_text(item, out, depth + 1)
+    elif isinstance(obj, dict):
+        for key in ("text", "content", "message", "output", "result", "error"):
+            if key in obj:
+                _collect_nested_text(obj[key], out, depth + 1)
+
+
+def _extract_step_text(ev: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ("content", "text", "message", "output", "result"):
+        if key in ev:
+            _collect_nested_text(ev.get(key), parts)
+    return "\n".join(parts)
+
+
+def _parse_file_uri(uri: str) -> str | None:
+    parsed = urllib.parse.urlparse(uri)
+    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+        return None
+    decoded = urllib.parse.unquote(parsed.path)
+    if not decoded or "\x00" in decoded:
+        return None
+    return decoded
+
+
+def _fallback_bg_log_path(transcript_path: Path, task_id: str) -> Path | None:
+    if (
+        not task_id
+        or ".." in task_id
+        or "\\" in task_id
+        or "\x00" in task_id
+        or task_id.startswith("/")
+        or task_id.count("/") > 1
+    ):
+        return None
+    suffix = task_id.rsplit("/", 1)[-1] if "/" in task_id else task_id
+    if not suffix or not _SAFE_BG_SUFFIX_RE.match(suffix):
+        return None
+    try:
+        tasks_dir_path = (transcript_path.parent.parent / "tasks").resolve()
+        candidate = (tasks_dir_path / f"{suffix}.log").resolve()
+        if not candidate.is_relative_to(tasks_dir_path):
+            return None
+        return candidate
+    except OSError:
+        return None
+
+
 def summarize_transcript(conversation_id: str, explicit_path: Path | None = None) -> dict[str, Any]:
     path = explicit_path if explicit_path is not None else transcript_path_for(conversation_id)
     stats: dict[str, Any] = {
@@ -1012,6 +1169,8 @@ def summarize_transcript(conversation_id: str, explicit_path: Path | None = None
         "swarm_link": "",
         "recent_errors": [],
         "mtime": 0.0,
+        "active_background_tasks": [],
+        "active_background_log_mtime": 0.0,
     }
     if not path.exists():
         return stats
@@ -1019,6 +1178,7 @@ def summarize_transcript(conversation_id: str, explicit_path: Path | None = None
         stats["mtime"] = path.stat().st_mtime
         models: set[str] = set()
         recent_errors: list[str] = []
+        active_bg: dict[str, str | None] = {}
         with path.open("r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.strip()
@@ -1028,10 +1188,18 @@ def summarize_transcript(conversation_id: str, explicit_path: Path | None = None
                     ev = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(ev, dict):
+                    continue
                 stats["steps"] += 1
                 ev_type = ev.get("type")
+                ev_status = str(ev.get("status") or "").upper()
+                ev_source = str(ev.get("source") or "SYSTEM").upper()
                 content = str(ev.get("content") or "")
                 ev_err = str(ev.get("error") or "")
+
+                step_text = ""
+                if ev_type == "GENERIC" or ev_type == "SYSTEM_MESSAGE":
+                    step_text = _extract_step_text(ev)
 
                 if ev_type == "CHECKPOINT":
                     stats["compaction_count"] += 1
@@ -1052,6 +1220,35 @@ def summarize_transcript(conversation_id: str, explicit_path: Path | None = None
                             stats["max_context_tokens"] = ctx
                     if content.strip():
                         stats["last_assistant_text"] = content.strip()
+                elif ev_type == "GENERIC" and ev_status == "RUNNING":
+                    m_start = _RE_BG_TASK_START.search(step_text)
+                    if m_start:
+                        tid = m_start.group(1).strip().rstrip(".,;:)]")
+                        if tid:
+                            log_path: str | None = None
+                            m_log = _RE_BG_TASK_LOG.search(step_text)
+                            if m_log:
+                                raw_uri = m_log.group(1).strip().rstrip(".,;)]")
+                                log_path = _parse_file_uri(raw_uri)
+                            if log_path is not None or tid not in active_bg:
+                                active_bg[tid] = log_path
+                elif ev_type == "SYSTEM_MESSAGE":
+                    if (
+                        ev_source == "SYSTEM"
+                        and _RE_BG_TASK_STILL_RUNNING.search(step_text)
+                        and not re.search(
+                            r'(?:^|\n|content=)\s*Task id\s+"[^"]+"\s+(?:finished|was\s+(?:canceled|cancelled))\s+with\s+result:',
+                            step_text,
+                            re.IGNORECASE,
+                        )
+                    ):
+                        pass
+                    else:
+                        for m_fin in _RE_BG_TASK_FINISHED.finditer(step_text):
+                            active_bg.pop(m_fin.group(1).strip(), None)
+                elif ev_type == "GENERIC" and ev_status == "DONE":
+                    for m_can in _RE_BG_TASK_CANCELLED_DONE.finditer(step_text):
+                        active_bg.pop(m_can.group(1).strip(), None)
 
                 if "sidecar://swarm/swarm_board/" in content and not stats["swarm_link"]:
                     m_link = re.search(r"sidecar://swarm/swarm_board/[^\s)\"']+", content)
@@ -1073,8 +1270,24 @@ def summarize_transcript(conversation_id: str, explicit_path: Path | None = None
                     if len(recent_errors) > 6:
                         recent_errors = recent_errors[-6:]
 
+        bg_tasks = sorted(active_bg.keys())
+        bg_log_mtime = 0.0
+        for tid in bg_tasks:
+            explicit_log = active_bg[tid]
+            log_candidate = Path(explicit_log) if explicit_log else _fallback_bg_log_path(path, tid)
+            if log_candidate is None:
+                continue
+            try:
+                mt = os.path.getmtime(log_candidate)
+                if mt > bg_log_mtime:
+                    bg_log_mtime = mt
+            except OSError:
+                pass
+
         stats["models"] = sorted(models)
         stats["recent_errors"] = recent_errors
+        stats["active_background_tasks"] = bg_tasks
+        stats["active_background_log_mtime"] = bg_log_mtime
     except OSError:
         pass
     return stats
@@ -1276,6 +1489,8 @@ def _empty_transcript_summary() -> dict[str, Any]:
         "swarm_link": "",
         "recent_errors": [],
         "mtime": 0.0,
+        "active_background_tasks": [],
+        "active_background_log_mtime": 0.0,
     }
 
 
